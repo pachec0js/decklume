@@ -1,0 +1,204 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from './App';
+import { api, type Estado } from './api';
+
+vi.mock('./api', () => ({
+  api: {
+    estado: vi.fn(),
+    listarRedes: vi.fn(),
+    ligarWifi: vi.fn(),
+    desligarWifi: vi.fn(),
+    listarUsb: vi.fn(),
+    conectarUsb: vi.fn(),
+    desconectarUsb: vi.fn(),
+    criarConvite: vi.fn(),
+    cancelarConvite: vi.fn(),
+    responderPareamento: vi.fn(),
+    listarAparelhos: vi.fn(),
+    revogarAparelho: vi.fn(),
+    aoTocar: vi.fn(),
+    aoPedirPareamento: vi.fn(),
+    aoEncerrarPedidoPareamento: vi.fn(),
+  },
+}));
+
+const falsa = vi.mocked(api);
+const ativo: Estado = { localAtivo: true, erroLocal: null, urlWifi: null };
+const cancelar = vi.fn();
+const cancelarPedido = vi.fn();
+const cancelarEncerramento = vi.fn();
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  falsa.estado.mockResolvedValue(ativo);
+  falsa.listarRedes.mockResolvedValue([{ nome: 'wlan0', ip: '192.168.0.5' }]);
+  falsa.listarUsb.mockResolvedValue([
+    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto' },
+    { serial: 'DEF', modelo: null, estado: 'nao_autorizado' },
+  ]);
+  falsa.listarAparelhos.mockResolvedValue([]);
+  falsa.aoTocar.mockResolvedValue(cancelar);
+  falsa.aoPedirPareamento.mockResolvedValue(cancelarPedido);
+  falsa.aoEncerrarPedidoPareamento.mockResolvedValue(cancelarEncerramento);
+  falsa.ligarWifi.mockResolvedValue(undefined);
+  falsa.desligarWifi.mockResolvedValue(undefined);
+  falsa.conectarUsb.mockResolvedValue(undefined);
+  falsa.desconectarUsb.mockResolvedValue(undefined);
+  falsa.criarConvite.mockResolvedValue({
+    url: 'http://127.0.0.1:47800/#p=segredo',
+    codigo: 'ABCD-EFGH-JKMN',
+    qrSvg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    validadeSegundos: 120,
+  });
+  falsa.cancelarConvite.mockResolvedValue(undefined);
+  falsa.responderPareamento.mockResolvedValue(null);
+  falsa.revogarAparelho.mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+const abrir = async () => {
+  const tela = render(<App />);
+  await screen.findByText('SM A155M');
+  return tela;
+};
+const botao = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+
+it('conecta e desconecta o celular pronto e orienta o não autorizado', async () => {
+  await abrir();
+  expect(screen.getByText('Autorize a depuração USB na tela do celular')).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: 'Conectar' })).toHaveLength(1);
+  fireEvent.click(botao('Conectar'));
+  await screen.findByText('Painel aberto no celular.');
+  expect(falsa.conectarUsb).toHaveBeenCalledWith('ABC');
+  fireEvent.click(botao('Desconectar'));
+  await screen.findByText('Cabo liberado.');
+  expect(falsa.desconectarUsb).toHaveBeenCalledWith('ABC');
+});
+
+it('desabilita os botões durante a operação e mostra o erro do USB', async () => {
+  let falhar: (erro: string) => void = () => undefined;
+  falsa.conectarUsb.mockReturnValue(new Promise((_, rejeitar) => (falhar = rejeitar)));
+  await abrir();
+  fireEvent.click(botao('Conectar'));
+  for (const nome of [
+    'Conectar',
+    'Desconectar',
+    'Procurar celulares',
+    'Ligar Wi-Fi',
+    'Gerar convite de pareamento',
+  ]) {
+    expect(botao(nome).disabled).toBe(true);
+  }
+  await act(async () => falhar('Reconecte o cabo.'));
+  expect(screen.getByRole('alert').textContent).toBe('Reconecte o cabo.');
+  expect(botao('Conectar').disabled).toBe(false);
+});
+
+it('liga o Wi-Fi na rede escolhida, mostra o endereço com aviso de risco residual e desliga', async () => {
+  await abrir();
+  falsa.estado.mockResolvedValue({ ...ativo, urlWifi: 'http://192.168.0.5:47800' });
+  fireEvent.click(botao('Ligar Wi-Fi'));
+  await screen.findByText('http://192.168.0.5:47800');
+  expect(falsa.ligarWifi).toHaveBeenCalledWith('192.168.0.5');
+  expect(screen.getByText(/USB é o modo mais seguro/)).toBeTruthy();
+  falsa.estado.mockResolvedValue(ativo);
+  fireEvent.click(botao('Desligar Wi-Fi'));
+  await screen.findByRole('button', { name: 'Ligar Wi-Fi' });
+  expect(falsa.desligarWifi).toHaveBeenCalledOnce();
+});
+
+it('mostra a porta ocupada e impede a conexão USB e pareamento', async () => {
+  falsa.estado.mockResolvedValue({
+    localAtivo: false,
+    erroLocal: 'A porta 47800 já está em uso.',
+    urlWifi: null,
+  });
+  await abrir();
+  expect(screen.getByText('Servidor parado')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('já está em uso');
+  expect(botao('Conectar').disabled).toBe(true);
+  expect(botao('Gerar convite de pareamento').disabled).toBe(true);
+});
+
+it('gera convite com QR e contagem regressiva, confirma pedido com nome como texto e cancela', async () => {
+  await abrir();
+  fireEvent.click(botao('Gerar convite de pareamento'));
+
+  await screen.findByTestId('codigo-pareamento');
+  expect(screen.getByTestId('codigo-pareamento').textContent).toBe('ABCD-EFGH-JKMN');
+  expect(screen.getByTestId('contagem-convite').textContent).toBe('Expira em 120 s');
+
+  const qr = screen.getByAltText('QR code para pareamento') as HTMLImageElement;
+  expect(qr.getAttribute('src')?.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+
+  // Recebe pedido de pareamento com caracteres HTML que devem ser renderizados como texto puro.
+  const pedir = falsa.aoPedirPareamento.mock.calls[0]![0];
+  act(() => {
+    pedir({ pedidoId: 'ped-1', nome: '<img src=x onerror=alert(1)>' });
+  });
+
+  const dialogo = screen.getByRole('dialog');
+  expect(dialogo.textContent).toContain("Permitir o aparelho '<img src=x onerror=alert(1)>'?");
+  expect(dialogo.querySelector('img')).toBeNull();
+
+  falsa.listarAparelhos.mockResolvedValue([
+    {
+      aparelhoId: 'ap-1',
+      nome: '<img src=x onerror=alert(1)>',
+      criadoEm: 1700000000,
+      ultimoUsoEm: 1700000100,
+    },
+  ]);
+
+  fireEvent.click(botao('Permitir'));
+  await screen.findByText('<img src=x onerror=alert(1)>');
+  expect(falsa.responderPareamento).toHaveBeenCalledWith('ped-1', true);
+
+  // Gera e cancela outro convite.
+  fireEvent.click(botao('Gerar convite de pareamento'));
+  await screen.findByTestId('codigo-pareamento');
+  fireEvent.click(botao('Cancelar'));
+  await screen.findByRole('button', { name: 'Gerar convite de pareamento' });
+  expect(falsa.cancelarConvite).toHaveBeenCalledOnce();
+});
+
+it('lista aparelhos pareados e revoga somente após confirmação', async () => {
+  falsa.listarAparelhos.mockResolvedValue([
+    {
+      aparelhoId: 'ap-1',
+      nome: 'Pixel 8',
+      criadoEm: 1700000000,
+      ultimoUsoEm: 1700000100,
+    },
+  ]);
+  await abrir();
+  await screen.findByText('Pixel 8');
+
+  fireEvent.click(botao('Revogar'));
+  expect(falsa.revogarAparelho).not.toHaveBeenCalled();
+
+  falsa.listarAparelhos.mockResolvedValue([]);
+  fireEvent.click(botao('Confirmar revogação'));
+  await screen.findByText('Nenhum aparelho pareado.');
+  expect(falsa.revogarAparelho).toHaveBeenCalledWith('ap-1');
+});
+
+it('lista os toques mais recentes e cancela todas as escutas ao fechar', async () => {
+  const tela = await abrir();
+  const tocar = falsa.aoTocar.mock.calls[0]![0];
+  act(() => {
+    for (let i = 1; i <= 10; i += 1) tocar(`botao-${i}`);
+  });
+  expect(screen.getByText('botao-10')).toBeTruthy();
+  expect(screen.queryByText('botao-2')).toBeNull();
+  tela.unmount();
+  await act(async () => undefined);
+  expect(cancelar).toHaveBeenCalledOnce();
+  expect(cancelarPedido).toHaveBeenCalledOnce();
+  expect(cancelarEncerramento).toHaveBeenCalledOnce();
+});

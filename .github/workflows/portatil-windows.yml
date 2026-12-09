@@ -1,0 +1,109 @@
+name: Portátil Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  empacotar:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências JS
+        run: npm ci
+
+      - name: Build do frontend
+        run: npm run build
+
+      - name: Configurar Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache do Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilar Decklume (release)
+        run: cargo build --release -p decklume
+
+      - name: Baixar platform-tools e montar ZIP portátil
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $url = 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip'
+          $tempDir = Join-Path $env:RUNNER_TEMP 'decklume-adb'
+          $zipPath = Join-Path $tempDir 'platform-tools.zip'
+          $extractDir = Join-Path $tempDir 'extraido'
+          $pacoteDir = 'Decklume-portatil'
+          $painelDest = Join-Path $pacoteDir 'painel'
+          $zipSaida = 'Decklume-portatil-windows.zip'
+
+          if (Test-Path $tempDir) { Remove-Item -Recurse -Force $tempDir }
+          if (Test-Path $pacoteDir) { Remove-Item -Recurse -Force $pacoteDir }
+          if (Test-Path $zipSaida) { Remove-Item -Force $zipSaida }
+
+          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $dataUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+
+          $exeOrigem = 'target\release\decklume.exe'
+          if (-not (Test-Path $exeOrigem)) {
+            throw "Executável não encontrado em $exeOrigem"
+          }
+
+          New-Item -ItemType Directory -Path $painelDest -Force | Out-Null
+          Copy-Item -LiteralPath $exeOrigem -Destination (Join-Path $pacoteDir 'decklume.exe')
+
+          Copy-Item -Path 'apps\painel\dist\*' -Destination $painelDest -Recurse
+          if (-not (Test-Path (Join-Path $painelDest 'index.html'))) {
+            throw 'apps\painel\dist\index.html não foi copiado para Decklume-portatil\painel\'
+          }
+
+          $ptDir = Join-Path $extractDir 'platform-tools'
+          $arquivosAdb = @('adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt')
+          foreach ($arquivo in $arquivosAdb) {
+            $origem = Join-Path $ptDir $arquivo
+            if (-not (Test-Path $origem)) {
+              throw "Arquivo esperado não encontrado em platform-tools: $arquivo"
+            }
+            Copy-Item -LiteralPath $origem -Destination (Join-Path $pacoteDir $arquivo)
+          }
+
+          $origemTexto = @"
+          Origem oficial do Android Debug Bridge (adb) incluído neste pacote:
+
+          URL: $url
+          Data do download (UTC): $dataUtc
+          SHA-256 do ZIP baixado: $hash
+          Arquivos extraídos: $($arquivosAdb -join ', ')
+          "@
+          Set-Content -LiteralPath (Join-Path $pacoteDir 'ORIGEM-ADB.txt') -Value $origemTexto -Encoding utf8
+
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $pacoteDir 'LICENSE')
+          Copy-Item -LiteralPath 'LEIA-ME-WINDOWS.txt' -Destination (Join-Path $pacoteDir 'LEIA-ME-WINDOWS.txt')
+
+          Compress-Archive -Path $pacoteDir -DestinationPath $zipSaida -Force
+
+      - name: Publicar artefato portátil
+        uses: actions/upload-artifact@v4
+        with:
+          name: Decklume-portatil-windows
+          path: Decklume-portatil-windows.zip
+          retention-days: 14
+          if-no-files-found: error

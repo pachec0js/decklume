@@ -1,0 +1,6 @@
+{
+  "identifier": "principal",
+  "description": "A janela só escuta eventos; os comandos do Decklume são próprios do app.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

@@ -1,0 +1,50 @@
+Decklume — Versão portátil para Windows
+=========================================
+
+Estado atual: prova de conexão (Fatia 1), sem pareamento e sem execução de
+ações reais no PC. Um toque no celular apenas aparece na janela do PC.
+
+1. Como abrir
+-------------
+- Extraia todo o conteúdo do ZIP para uma pasta (não execute direto de dentro
+  do ZIP). Mantenha `decklume.exe`, a pasta `painel` e os arquivos do `adb`
+  juntos na mesma pasta.
+- Dê um duplo clique em `decklume.exe`. Não precisa instalar nem ter permissão
+  de administrador.
+- Se aparecer o aviso azul do Windows Defender SmartScreen ("O Windows protegeu
+  o computador"), clique em "Mais informações" e depois em "Executar assim mesmo".
+- Requisito: Microsoft Edge WebView2 Runtime (já vem instalado no Windows 10
+  e Windows 11 atualizados).
+
+2. Conectar celular Android por cabo USB
+----------------------------------------
+O `adb.exe` já vem junto nesta pasta e é usado automaticamente.
+
+1. No celular, ative as Opções do desenvolvedor e ligue a "Depuração USB".
+2. Conecte o cabo USB no PC.
+3. Aceite o pedido "Permitir depuração USB" que aparecer na tela do celular.
+4. No Decklume, clique em "Procurar celulares" e depois em "Conectar".
+
+Observação: alguns aparelhos exigem o driver USB do fabricante instalado no
+Windows para serem reconhecidos.
+
+3. Conectar por Wi-Fi (Android e iPhone)
+----------------------------------------
+Use o Wi-Fi apenas em uma rede confiável: nesta fase ainda não há pareamento
+nem criptografia.
+
+1. Na janela do Decklume, escolha a rede e clique em "Ligar Wi-Fi".
+2. Abra o endereço exibido no navegador do celular.
+
+Observações importantes:
+- O Firewall do Windows pode pedir permissão na primeira vez que você ligar o
+  Wi-Fi.
+- Redes de faculdade, trabalho ou Wi-Fi público costumam bloquear a conexão
+  entre aparelhos (isolamento de clientes). Se não abrir, use o cabo USB no
+  Android.
+
+4. Licença e arquivos incluídos
+-------------------------------
+- `LICENSE`: licença GPL-3.0 do Decklume.
+- `ORIGEM-ADB.txt` e `NOTICE.txt`: origem, hash SHA-256 e avisos do `adb`
+  oficial do Android Platform Tools.

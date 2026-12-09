@@ -1,0 +1,7 @@
+node_modules/
+target/
+dist/
+.agy-runs/
+.env*
+*.log
+src-tauri/gen/

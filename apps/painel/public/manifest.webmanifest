@@ -1,0 +1,17 @@
+{
+  "name": "Decklume",
+  "short_name": "Decklume",
+  "lang": "pt-BR",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/icone.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

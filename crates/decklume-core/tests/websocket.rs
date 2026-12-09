@@ -1,0 +1,1149 @@
+//! Testes de integração WebSocket v2: pareamento, autenticação, sessões, revogação e limites.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use decklume_core::{
+    ChaveAparelho, CodigoErroProtocolo, ConfigSeguranca, ConfigServidor, ControleAcesso,
+    EventoPainel, LIMITE_CONEXOES_WS, LIMITE_MENSAGENS_POR_SEGUNDO,
+    LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO, MensagemServidor, TAMANHO_MAXIMO_MENSAGEM,
+    VERSAO_PROTOCOLO, calcular_mac_pressionar, calcular_prova_autenticacao, vincular_servidor,
+};
+use futures_util::{SinkExt, StreamExt};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+type ClienteWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct ServidorTeste {
+    porta: u16,
+    eventos: mpsc::Receiver<EventoPainel>,
+    acesso: Arc<ControleAcesso>,
+    parar: Option<oneshot::Sender<()>>,
+    tarefa: JoinHandle<()>,
+    _dir: TempDir,
+}
+
+impl ServidorTeste {
+    async fn iniciar() -> Self {
+        Self::iniciar_com(64, ConfigSeguranca::default()).await
+    }
+
+    async fn iniciar_com_capacidade(capacidade: usize) -> Self {
+        Self::iniciar_com(capacidade, ConfigSeguranca::default()).await
+    }
+
+    async fn iniciar_com_seguranca(seguranca: ConfigSeguranca) -> Self {
+        Self::iniciar_com(64, seguranca).await
+    }
+
+    async fn iniciar_com(capacidade: usize, seguranca: ConfigSeguranca) -> Self {
+        let dir = TempDir::new().expect("criar pasta temporária");
+        let config = ConfigServidor::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, dir.path());
+        let (tx, rx) = mpsc::channel(capacidade);
+        let acesso = Arc::new(
+            ControleAcesso::com_config(dir.path().join("aparelhos.json"), seguranca)
+                .expect("criar controle de acesso"),
+        );
+        let servidor = vincular_servidor(config, tx, Arc::clone(&acesso))
+            .await
+            .expect("vincular servidor em 127.0.0.1:0");
+        let porta = servidor.endereco_local().port();
+        let (parar_tx, parar_rx) = oneshot::channel();
+
+        let tarefa = tokio::spawn(async move {
+            let _ = servidor
+                .servir_ate(async move {
+                    let _ = parar_rx.await;
+                })
+                .await;
+        });
+
+        Self {
+            porta,
+            eventos: rx,
+            acesso,
+            parar: Some(parar_tx),
+            tarefa,
+            _dir: dir,
+        }
+    }
+
+    async fn encerrar(mut self) {
+        if let Some(tx) = self.parar.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.tarefa.await;
+    }
+}
+
+async fn conectar_ws(porta: u16) -> Result<ClienteWs, WsError> {
+    conectar_ws_com_origin(porta, &format!("http://127.0.0.1:{porta}")).await
+}
+
+async fn conectar_ws_com_origin(porta: u16, origin: &str) -> Result<ClienteWs, WsError> {
+    let url = format!("ws://127.0.0.1:{porta}/ws");
+    let mut req = url.into_client_request().expect("request WS válida");
+    req.headers_mut()
+        .insert("Origin", origin.parse().expect("Origin válido"));
+
+    let (ws, _) = connect_async(req).await?;
+    Ok(ws)
+}
+
+async fn ler_mensagem_servidor(ws: &mut ClienteWs) -> MensagemServidor {
+    while let Some(item) = ws.next().await {
+        match item.expect("mensagem WS válida do servidor") {
+            Message::Text(texto) => {
+                return serde_json::from_str(texto.as_str()).expect("JSON válido do servidor");
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            outro => panic!("quadro inesperado do servidor: {outro:?}"),
+        }
+    }
+    panic!("conexão fechada antes da mensagem esperada");
+}
+
+async fn ler_ola(ws: &mut ClienteWs) -> String {
+    match ler_mensagem_servidor(ws).await {
+        MensagemServidor::Ola {
+            versao_protocolo,
+            desafio,
+        } => {
+            assert_eq!(versao_protocolo, VERSAO_PROTOCOLO);
+            assert!(!desafio.is_empty());
+            desafio
+        }
+        outro => panic!("esperava ola, recebeu {outro:?}"),
+    }
+}
+
+async fn esperar_fechamento(ws: &mut ClienteWs) {
+    let fechamento = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout aguardando fechamento da conexão");
+    match fechamento {
+        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {}
+        Some(Ok(outro)) => panic!("esperava fechamento da conexão, recebeu: {outro:?}"),
+    }
+}
+
+async fn parear_aparelho_com_segredo(
+    srv: &mut ServidorTeste,
+    ws: &mut ClienteWs,
+    nome: &str,
+) -> (String, ChaveAparelho, String) {
+    let desafio = ler_ola(ws).await;
+    let (convite, _) = srv.acesso.criar_convite().expect("criar convite");
+
+    let msg_parear = serde_json::json!({
+        "tipo": "parear",
+        "segredo": convite.segredo(),
+        "nome": nome,
+    });
+    ws.send(Message::text(msg_parear.to_string()))
+        .await
+        .expect("enviar parear");
+
+    assert!(matches!(
+        ler_mensagem_servidor(ws).await,
+        MensagemServidor::AguardandoConfirmacao
+    ));
+
+    let pedido_id = match tokio::time::timeout(Duration::from_secs(1), srv.eventos.recv())
+        .await
+        .expect("timeout aguardando pedido")
+        .expect("evento pedido")
+    {
+        EventoPainel::PedidoPareamento { pedido_id, nome: n } => {
+            assert_eq!(n, nome);
+            pedido_id
+        }
+        outro => panic!("esperava PedidoPareamento, recebeu {outro:?}"),
+    };
+
+    srv.acesso
+        .responder_pedido(&pedido_id, true)
+        .expect("aceitar pedido");
+
+    let (aparelho_id, chave_b64) = match ler_mensagem_servidor(ws).await {
+        MensagemServidor::Pareado { aparelho_id, chave } => (aparelho_id, chave),
+        outro => panic!("esperava pareado, recebeu {outro:?}"),
+    };
+    let chave = ChaveAparelho::de_base64url(&chave_b64).expect("chave válida");
+    (aparelho_id, chave, desafio)
+}
+
+async fn autenticar_em_ws(
+    ws: &mut ClienteWs,
+    desafio: &str,
+    aparelho_id: &str,
+    chave: &ChaveAparelho,
+) {
+    let prova = calcular_prova_autenticacao(chave, desafio);
+    let msg = serde_json::json!({
+        "tipo": "autenticar",
+        "aparelhoId": aparelho_id,
+        "prova": prova,
+    });
+    ws.send(Message::text(msg.to_string()))
+        .await
+        .expect("enviar autenticar");
+
+    assert!(matches!(
+        ler_mensagem_servidor(ws).await,
+        MensagemServidor::Autenticado
+    ));
+}
+
+async fn conectar_e_autenticar(
+    srv: &mut ServidorTeste,
+) -> (ClienteWs, String, ChaveAparelho, String) {
+    let mut ws = conectar_ws(srv.porta).await.expect("conectar WS");
+    let (aparelho_id, chave, desafio) = parear_aparelho_com_segredo(srv, &mut ws, "Celular").await;
+    autenticar_em_ws(&mut ws, &desafio, &aparelho_id, &chave).await;
+    (ws, aparelho_id, chave, desafio)
+}
+
+fn montar_pressionar(
+    chave: &ChaveAparelho,
+    desafio: &str,
+    botao_id: &str,
+    seq: u32,
+    contador: u64,
+) -> String {
+    let mac = calcular_mac_pressionar(chave, desafio, botao_id, seq, contador);
+    serde_json::json!({
+        "tipo": "pressionar",
+        "botaoId": botao_id,
+        "seq": seq,
+        "contador": contador,
+        "mac": mac,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn recebe_ola_com_desafio_unico_pareia_autentica_e_processa_toque() {
+    let mut srv = ServidorTeste::iniciar().await;
+
+    let mut ws1 = conectar_ws(srv.porta).await.expect("conectar WS 1");
+    let (aparelho_id, chave, desafio_1) =
+        parear_aparelho_com_segredo(&mut srv, &mut ws1, "Pixel 8").await;
+    autenticar_em_ws(&mut ws1, &desafio_1, &aparelho_id, &chave).await;
+
+    ws1.send(Message::text(montar_pressionar(
+        &chave, &desafio_1, "teste", 1, 1,
+    )))
+    .await
+    .expect("enviar pressionar");
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws1).await,
+        MensagemServidor::Resultado { seq: 1, ok: true }
+    );
+
+    let evento = tokio::time::timeout(Duration::from_secs(1), srv.eventos.recv())
+        .await
+        .expect("timeout aguardando evento")
+        .expect("evento no canal");
+    assert_eq!(
+        evento,
+        EventoPainel::Toque {
+            aparelho_id: aparelho_id.clone(),
+            botao_id: "teste".to_owned(),
+            seq: 1,
+        }
+    );
+
+    // Segunda conexão recebe desafio distinto e se autentica sem parear de novo.
+    let mut ws2 = conectar_ws(srv.porta).await.expect("conectar WS 2");
+    let desafio_2 = ler_ola(&mut ws2).await;
+    assert_ne!(desafio_1, desafio_2);
+    autenticar_em_ws(&mut ws2, &desafio_2, &aparelho_id, &chave).await;
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn pareamento_por_codigo_sem_hifen_e_minusculo_funciona() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let mut ws = conectar_ws(srv.porta).await.expect("conectar");
+    let desafio = ler_ola(&mut ws).await;
+
+    let (convite, _) = srv.acesso.criar_convite().expect("convite");
+    let codigo_sujo = convite.codigo().replace('-', "").to_lowercase();
+
+    let msg = serde_json::json!({
+        "tipo": "parear",
+        "codigo": codigo_sujo,
+        "nome": "iPhone",
+    });
+    ws.send(Message::text(msg.to_string())).await.unwrap();
+
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::AguardandoConfirmacao
+    ));
+
+    let pedido_id = match srv.eventos.recv().await.expect("pedido") {
+        EventoPainel::PedidoPareamento { pedido_id, .. } => pedido_id,
+        outro => panic!("inesperado: {outro:?}"),
+    };
+    srv.acesso.responder_pedido(&pedido_id, true).unwrap();
+
+    let (aparelho_id, chave_b64) = match ler_mensagem_servidor(&mut ws).await {
+        MensagemServidor::Pareado { aparelho_id, chave } => (aparelho_id, chave),
+        outro => panic!("inesperado: {outro:?}"),
+    };
+    let chave = ChaveAparelho::de_base64url(&chave_b64).unwrap();
+    autenticar_em_ws(&mut ws, &desafio, &aparelho_id, &chave).await;
+
+    let _ = ws.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn toque_sem_parear_ou_mensagem_antes_de_autenticar_sao_recusados_e_fecham() {
+    let mut srv = ServidorTeste::iniciar().await;
+
+    let mut ws = conectar_ws(srv.porta).await.expect("conectar");
+    let _ = ler_ola(&mut ws).await;
+
+    ws.send(Message::text(
+        r#"{"tipo":"pressionar","botaoId":"teste","seq":1,"contador":1,"mac":"falso"}"#,
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::NaoAutenticado,
+        }
+    );
+    esperar_fechamento(&mut ws).await;
+    assert!(srv.eventos.try_recv().is_err());
+
+    // Quadro binário antes de autenticar também retorna nao_autenticado e fecha.
+    let mut ws_bin = conectar_ws(srv.porta).await.expect("conectar");
+    let _ = ler_ola(&mut ws_bin).await;
+    ws_bin.send(Message::binary(vec![1, 2, 3])).await.unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_bin).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::NaoAutenticado,
+        }
+    );
+    esperar_fechamento(&mut ws_bin).await;
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn convite_expirado_substituido_usado_e_cinco_erros_falham_com_mesmo_codigo() {
+    let srv = ServidorTeste::iniciar_com_seguranca(ConfigSeguranca {
+        validade_convite: Duration::from_millis(80),
+        prazo_confirmacao: Duration::from_secs(5),
+        prazo_autenticacao: Duration::from_secs(5),
+    })
+    .await;
+
+    // 1) Convite expirado
+    let mut ws = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws).await;
+    let (expirado, _) = srv.acesso.criar_convite().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": expirado.segredo(),
+            "nome": "Celular"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+
+    // 2) Convite substituído
+    let (antigo, _) = srv.acesso.criar_convite().unwrap();
+    let (_novo, _) = srv.acesso.criar_convite().unwrap();
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": antigo.segredo(),
+            "nome": "Celular"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+
+    // 3) 5 erros invalidam o convite (6ª tentativa mesmo com segredo certo falha)
+    let (vitima, _) = srv.acesso.criar_convite().unwrap();
+    for _ in 0..5 {
+        ws.send(Message::text(
+            r#"{"tipo":"parear","codigo":"000000000000","nome":"Celular"}"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            ler_mensagem_servidor(&mut ws).await,
+            MensagemServidor::Erro {
+                codigo: CodigoErroProtocolo::PareamentoInvalido,
+            }
+        );
+    }
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": vitima.segredo(),
+            "nome": "Celular"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+    let _ = ws.close(None).await;
+
+    // 4) Convite já usado não pode ser reutilizado
+    let srv_longo = ServidorTeste::iniciar().await;
+    let mut srv_longo = srv_longo;
+    let (usado, _) = srv_longo.acesso.criar_convite().unwrap();
+    let mut ws_a = conectar_ws(srv_longo.porta).await.unwrap();
+    let _ = ler_ola(&mut ws_a).await;
+    ws_a.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": usado.segredo(),
+            "nome": "A"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws_a).await,
+        MensagemServidor::AguardandoConfirmacao
+    ));
+    let pedido_id = match srv_longo.eventos.recv().await.unwrap() {
+        EventoPainel::PedidoPareamento { pedido_id, .. } => pedido_id,
+        outro => panic!("inesperado: {outro:?}"),
+    };
+    srv_longo.acesso.responder_pedido(&pedido_id, true).unwrap();
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws_a).await,
+        MensagemServidor::Pareado { .. }
+    ));
+
+    let mut ws_b = conectar_ws(srv_longo.porta).await.unwrap();
+    let _ = ler_ola(&mut ws_b).await;
+    ws_b.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": usado.segredo(),
+            "nome": "B"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_b).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+
+    let _ = ws_a.close(None).await;
+    let _ = ws_b.close(None).await;
+    srv.encerrar().await;
+    srv_longo.encerrar().await;
+}
+
+#[tokio::test]
+async fn limite_global_de_pareamento_retorna_pareamento_limite_e_fecha() {
+    let srv = ServidorTeste::iniciar().await;
+    let _ = srv.acesso.criar_convite().unwrap();
+
+    let mut ws = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws).await;
+
+    for i in 0..LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO {
+        if i == 4 {
+            let _ = srv.acesso.criar_convite().unwrap();
+        }
+        ws.send(Message::text(
+            r#"{"tipo":"parear","codigo":"000000000000","nome":"Celular"}"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            ler_mensagem_servidor(&mut ws).await,
+            MensagemServidor::Erro {
+                codigo: CodigoErroProtocolo::PareamentoInvalido,
+            }
+        );
+    }
+
+    ws.send(Message::text(
+        r#"{"tipo":"parear","codigo":"000000000000","nome":"Celular"}"#,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoLimite,
+        }
+    );
+    esperar_fechamento(&mut ws).await;
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn recusa_e_prazo_confirmacao_retornam_pareamento_recusado_e_invalidam_convite() {
+    let mut srv = ServidorTeste::iniciar_com_seguranca(ConfigSeguranca {
+        validade_convite: Duration::from_secs(30),
+        prazo_confirmacao: Duration::from_millis(120),
+        prazo_autenticacao: Duration::from_secs(10),
+    })
+    .await;
+
+    // 1) Recusa explícita
+    let (c1, _) = srv.acesso.criar_convite().unwrap();
+    let mut ws1 = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws1).await;
+    ws1.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": c1.segredo(),
+            "nome": "Recusado"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws1).await,
+        MensagemServidor::AguardandoConfirmacao
+    ));
+    let p1 = match srv.eventos.recv().await.unwrap() {
+        EventoPainel::PedidoPareamento { pedido_id, .. } => pedido_id,
+        outro => panic!("inesperado: {outro:?}"),
+    };
+    srv.acesso.responder_pedido(&p1, false).unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws1).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoRecusado,
+        }
+    );
+    esperar_fechamento(&mut ws1).await;
+
+    // Convite recusado não funciona mais.
+    let mut ws_check = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws_check).await;
+    ws_check
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "parear",
+                "segredo": c1.segredo(),
+                "nome": "Outro"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_check).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+    let _ = ws_check.close(None).await;
+
+    // 2) Prazo de confirmação esgotado
+    let (c2, _) = srv.acesso.criar_convite().unwrap();
+    let mut ws2 = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws2).await;
+    ws2.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": c2.segredo(),
+            "nome": "Lento"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws2).await,
+        MensagemServidor::AguardandoConfirmacao
+    ));
+
+    let _ = srv.eventos.recv().await.unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws2).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoRecusado,
+        }
+    );
+    esperar_fechamento(&mut ws2).await;
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn prova_errada_desconhecido_e_revogado_respondem_igual_nao_autorizado_e_fecham() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, aparelho_id, chave, _desafio) = conectar_e_autenticar(&mut srv).await;
+    let _ = ws.close(None).await;
+
+    // 1) Prova errada
+    let mut ws_errado = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws_errado).await;
+    ws_errado
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "autenticar",
+                "aparelhoId": aparelho_id,
+                "prova": "prova-errada",
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let resp_errada = ler_mensagem_servidor(&mut ws_errado).await;
+    esperar_fechamento(&mut ws_errado).await;
+
+    // 2) Aparelho desconhecido
+    let mut ws_desconhecido = conectar_ws(srv.porta).await.unwrap();
+    let desafio_desc = ler_ola(&mut ws_desconhecido).await;
+    let prova_desc = calcular_prova_autenticacao(&chave, &desafio_desc);
+    ws_desconhecido
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "autenticar",
+                "aparelhoId": "nao-existe",
+                "prova": prova_desc,
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let resp_desconhecido = ler_mensagem_servidor(&mut ws_desconhecido).await;
+    esperar_fechamento(&mut ws_desconhecido).await;
+
+    // 3) Aparelho revogado
+    assert!(srv.acesso.revogar_aparelho(&aparelho_id).unwrap());
+    let mut ws_revogado = conectar_ws(srv.porta).await.unwrap();
+    let desafio_rev = ler_ola(&mut ws_revogado).await;
+    let prova_rev = calcular_prova_autenticacao(&chave, &desafio_rev);
+    ws_revogado
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "autenticar",
+                "aparelhoId": aparelho_id,
+                "prova": prova_rev,
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let resp_revogado = ler_mensagem_servidor(&mut ws_revogado).await;
+    esperar_fechamento(&mut ws_revogado).await;
+
+    let esperado = MensagemServidor::Erro {
+        codigo: CodigoErroProtocolo::NaoAutorizado,
+    };
+    assert_eq!(resp_errada, esperado);
+    assert_eq!(resp_desconhecido, esperado);
+    assert_eq!(resp_revogado, esperado);
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn prazo_de_autenticacao_fecha_conexao_nao_autenticada() {
+    let srv = ServidorTeste::iniciar_com_seguranca(ConfigSeguranca {
+        validade_convite: Duration::from_secs(30),
+        prazo_confirmacao: Duration::from_secs(30),
+        prazo_autenticacao: Duration::from_millis(100),
+    })
+    .await;
+
+    let mut ws = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws).await;
+
+    esperar_fechamento(&mut ws).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn contador_zero_repetido_menor_e_mac_errado_rejeitam_e_fecham() {
+    let mut srv = ServidorTeste::iniciar().await;
+
+    // Contador 0
+    let (mut ws0, _id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+    ws0.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 1, 0,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws0).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::MensagemRejeitada,
+        }
+    );
+    esperar_fechamento(&mut ws0).await;
+
+    // Contador repetido (2 depois 2)
+    let mut ws_rep = conectar_ws(srv.porta).await.unwrap();
+    let d_rep = ler_ola(&mut ws_rep).await;
+    autenticar_em_ws(&mut ws_rep, &d_rep, &_id, &chave).await;
+    ws_rep
+        .send(Message::text(montar_pressionar(
+            &chave, &d_rep, "teste", 1, 2,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_rep).await,
+        MensagemServidor::Resultado { seq: 1, ok: true }
+    );
+    let _ = srv.eventos.recv().await.unwrap();
+
+    ws_rep
+        .send(Message::text(montar_pressionar(
+            &chave, &d_rep, "teste", 2, 2,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_rep).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::MensagemRejeitada,
+        }
+    );
+    esperar_fechamento(&mut ws_rep).await;
+
+    // Contador menor (5 depois 4)
+    let mut ws_men = conectar_ws(srv.porta).await.unwrap();
+    let d_men = ler_ola(&mut ws_men).await;
+    autenticar_em_ws(&mut ws_men, &d_men, &_id, &chave).await;
+    ws_men
+        .send(Message::text(montar_pressionar(
+            &chave, &d_men, "teste", 1, 5,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_men).await,
+        MensagemServidor::Resultado { seq: 1, ok: true }
+    );
+    let _ = srv.eventos.recv().await.unwrap();
+
+    ws_men
+        .send(Message::text(montar_pressionar(
+            &chave, &d_men, "teste", 2, 4,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_men).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::MensagemRejeitada,
+        }
+    );
+    esperar_fechamento(&mut ws_men).await;
+
+    // MAC errado
+    let mut ws_mac = conectar_ws(srv.porta).await.unwrap();
+    let d_mac = ler_ola(&mut ws_mac).await;
+    autenticar_em_ws(&mut ws_mac, &d_mac, &_id, &chave).await;
+    ws_mac
+        .send(Message::text(
+            r#"{"tipo":"pressionar","botaoId":"teste","seq":1,"contador":1,"mac":"mac_adulterado"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_mac).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::MensagemRejeitada,
+        }
+    );
+    esperar_fechamento(&mut ws_mac).await;
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn parear_depois_de_autenticar_e_recusado() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, _id, _chave, _desafio) = conectar_e_autenticar(&mut srv).await;
+    let (convite, _) = srv.acesso.criar_convite().unwrap();
+
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": convite.segredo(),
+            "nome": "Outro"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+
+    let _ = ws.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn revogacao_fecha_sessao_autenticada_ativa_na_hora() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, aparelho_id, _chave, _desafio) = conectar_e_autenticar(&mut srv).await;
+
+    assert!(srv.acesso.revogar_aparelho(&aparelho_id).unwrap());
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::NaoAutorizado,
+        }
+    );
+    esperar_fechamento(&mut ws).await;
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn origin_falso_no_parear_retorna_403() {
+    let srv = ServidorTeste::iniciar().await;
+    match conectar_ws_com_origin(srv.porta, "http://evil.example").await {
+        Err(WsError::Http(resp)) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
+        outro => panic!("esperava HTTP 403 com Origin falso, recebeu {outro:?}"),
+    }
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn mensagem_invalida_e_binario_apos_autenticar_respondem_erro_e_mantem_conexao() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    ws.send(Message::text(
+        r#"{"tipo":"pressionar","botaoId":"teste","seq":1,"contador":1,"mac":"m","extra":1}"#,
+    ))
+    .await
+    .expect("enviar mensagem com campo desconhecido");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::MensagemInvalida,
+        }
+    );
+
+    ws.send(Message::binary(vec![1_u8, 2, 3]))
+        .await
+        .expect("enviar quadro binário");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::MensagemInvalida,
+        }
+    );
+
+    // A conexão continua funcional após os erros de formato.
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "ok", 2, 1,
+    )))
+    .await
+    .expect("enviar toque válido após erros");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado { seq: 2, ok: true }
+    );
+    assert_eq!(
+        srv.eventos.recv().await,
+        Some(EventoPainel::Toque {
+            aparelho_id,
+            botao_id: "ok".to_owned(),
+            seq: 2,
+        })
+    );
+
+    let _ = ws.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn limite_de_tamanho_recusa_mensagem_maior_que_4096_bytes() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, _id, _chave, _desafio) = conectar_e_autenticar(&mut srv).await;
+
+    let payload_grande = "x".repeat(TAMANHO_MAXIMO_MENSAGEM + 64);
+    let _ = ws.send(Message::text(payload_grande)).await;
+
+    let proximo = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout aguardando encerramento por tamanho");
+
+    match proximo {
+        None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {}
+        Some(Ok(outro)) => panic!("esperava erro ou fechamento por tamanho, recebeu: {outro:?}"),
+    }
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn limite_de_taxa_encerra_na_21a_mensagem() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, _id, chave, _desafio) = conectar_e_autenticar(&mut srv).await;
+
+    // A 1ª mensagem da conexão foi `autenticar`, ou 1..=20 se contar depois; vamos enviar até atingir 20 na janela.
+    // Como `autenticar` foi a 1ª mensagem na janela (ou `parear` + `autenticar` foram 2), reconectamos e fazemos apenas `autenticar` (1ª) + 19 `pressionar` = 20, e a 21ª excede.
+    let _ = ws.close(None).await;
+
+    let mut ws2 = conectar_ws(srv.porta).await.unwrap();
+    let d2 = ler_ola(&mut ws2).await;
+    autenticar_em_ws(&mut ws2, &d2, &_id, &chave).await;
+
+    for seq in 1..=(LIMITE_MENSAGENS_POR_SEGUNDO as u32 - 1) {
+        let msg = montar_pressionar(&chave, &d2, "teste", seq, u64::from(seq));
+        ws2.send(Message::text(msg))
+            .await
+            .expect("enviar dentro do limite");
+        assert_eq!(
+            ler_mensagem_servidor(&mut ws2).await,
+            MensagemServidor::Resultado { seq, ok: true }
+        );
+    }
+
+    let msg_21 = montar_pressionar(&chave, &d2, "teste", 20, 20);
+    ws2.send(Message::text(msg_21))
+        .await
+        .expect("enviar 21ª mensagem");
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws2).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::LimiteExcedido,
+        }
+    );
+
+    esperar_fechamento(&mut ws2).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn limite_de_oito_conexoes_retorna_503_e_libera_vaga_ao_desconectar() {
+    let srv = ServidorTeste::iniciar().await;
+    let mut conexoes = Vec::with_capacity(LIMITE_CONEXOES_WS);
+
+    for _ in 0..LIMITE_CONEXOES_WS {
+        let mut ws = conectar_ws(srv.porta)
+            .await
+            .expect("abrir uma das 8 conexões permitidas");
+        let _ = ler_ola(&mut ws).await;
+        conexoes.push(ws);
+    }
+
+    match conectar_ws(srv.porta).await {
+        Err(WsError::Http(resposta)) => {
+            assert_eq!(resposta.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(outro) => panic!("esperava HTTP 503 na 9ª conexão, recebeu erro: {outro:?}"),
+        Ok(_) => panic!("a 9ª conexão deveria ser recusada com 503"),
+    }
+
+    let mut primeira = conexoes.remove(0);
+    let _ = primeira.close(None).await;
+    drop(primeira);
+
+    let mut reconectada = None;
+    for _ in 0..20 {
+        if let Ok(ws) = conectar_ws(srv.porta).await {
+            reconectada = Some(ws);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut nova_ws = reconectada.expect("vaga deveria ter sido liberada após desconexão");
+    let _ = ler_ola(&mut nova_ws).await;
+
+    let _ = nova_ws.close(None).await;
+    for mut ws in conexoes {
+        let _ = ws.close(None).await;
+    }
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn canal_de_eventos_cheio_responde_resultado_ok_false() {
+    let mut srv = ServidorTeste::iniciar_com_capacidade(1).await;
+    let (mut ws, aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 1, 1,
+    )))
+    .await
+    .expect("enviar 1º toque para encher o canal");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado { seq: 1, ok: true }
+    );
+
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 2, 2,
+    )))
+    .await
+    .expect("enviar 2º toque com canal cheio");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado { seq: 2, ok: false }
+    );
+
+    assert_eq!(
+        srv.eventos.recv().await,
+        Some(EventoPainel::Toque {
+            aparelho_id: aparelho_id.clone(),
+            botao_id: "teste".to_owned(),
+            seq: 1,
+        })
+    );
+
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 3, 3,
+    )))
+    .await
+    .expect("enviar 3º toque após drenar canal");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado { seq: 3, ok: true }
+    );
+    assert_eq!(
+        srv.eventos.recv().await,
+        Some(EventoPainel::Toque {
+            aparelho_id,
+            botao_id: "teste".to_owned(),
+            seq: 3,
+        })
+    );
+
+    let _ = ws.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn canal_de_eventos_fechado_responde_resultado_ok_false() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, _id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    srv.eventos.close();
+
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 1, 1,
+    )))
+    .await
+    .expect("enviar toque com canal fechado");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado { seq: 1, ok: false }
+    );
+
+    let _ = ws.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn encerrar_fecha_websocket_aberto_em_tempo_limitado() {
+    let servidor = ServidorTeste::iniciar().await;
+    let mut ws = conectar_ws(servidor.porta).await.expect("conectar");
+    let _ = ler_ola(&mut ws).await;
+
+    let mut travado = TcpStream::connect(("127.0.0.1", servidor.porta))
+        .await
+        .expect("conectar TCP");
+    tokio::io::AsyncWriteExt::write_all(&mut travado, b"GET / HTTP/1.1\r\n")
+        .await
+        .expect("enviar requisição parcial");
+
+    let porta = servidor.porta;
+    tokio::time::timeout(Duration::from_secs(5), servidor.encerrar())
+        .await
+        .expect("encerramento deve ter prazo");
+
+    let fim = tokio::time::timeout(Duration::from_secs(1), ws.next())
+        .await
+        .expect("WebSocket deve ser fechado");
+    match fim {
+        Some(Ok(Message::Close(Some(quadro)))) => assert_eq!(u16::from(quadro.code), 1001),
+        outro => panic!("esperado fechamento 1001, recebido {outro:?}"),
+    }
+    assert!(conectar_ws(porta).await.is_err());
+}
+
+#[tokio::test]
+async fn pings_contam_no_limite_de_taxa() {
+    let servidor = ServidorTeste::iniciar().await;
+    let mut ws = conectar_ws(servidor.porta).await.expect("conectar");
+    let _ = ler_ola(&mut ws).await;
+    for _ in 0..=LIMITE_MENSAGENS_POR_SEGUNDO {
+        ws.send(Message::Ping(Vec::new().into()))
+            .await
+            .expect("enviar ping");
+    }
+    let excedeu = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(&msg, Message::Text(t) if t.as_str().contains("limite_excedido")) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("resposta ao excesso de pings");
+    assert!(excedeu);
+    servidor.encerrar().await;
+}

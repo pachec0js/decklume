@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/decklume-core", "src-tauri"]
+resolver = "3"

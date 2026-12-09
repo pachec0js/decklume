@@ -1147,3 +1147,178 @@ async fn pings_contam_no_limite_de_taxa() {
     assert!(excedeu);
     servidor.encerrar().await;
 }
+
+#[tokio::test]
+async fn convite_usb_pareia_direto_sem_confirmacao_com_nome_do_pc_e_uso_unico() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let convite = srv
+        .acesso
+        .criar_convite_usb("SM A155M")
+        .expect("criar convite usb");
+
+    let mut ws = conectar_ws(srv.porta).await.expect("conectar WS");
+    let desafio = ler_ola(&mut ws).await;
+
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": convite.segredo(),
+            "nome": "Nome Do Celular Ignorado",
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("enviar parear usb");
+
+    // Deve responder diretamente com `pareado`, sem `aguardando_confirmacao`.
+    let (aparelho_id, chave_b64) = match ler_mensagem_servidor(&mut ws).await {
+        MensagemServidor::Pareado { aparelho_id, chave } => (aparelho_id, chave),
+        outro => panic!("esperava Pareado direto no USB, recebeu {outro:?}"),
+    };
+    let chave = ChaveAparelho::de_base64url(&chave_b64).expect("chave válida");
+
+    // Evento emitido deve ser AparelhoPareado (sem PedidoPareamento) com o nome lido no PC.
+    let evento = tokio::time::timeout(Duration::from_secs(1), srv.eventos.recv())
+        .await
+        .expect("timeout aguardando AparelhoPareado")
+        .expect("evento no canal");
+    assert_eq!(
+        evento,
+        EventoPainel::AparelhoPareado {
+            aparelho_id: aparelho_id.clone(),
+            nome: "SM A155M".to_owned(),
+        }
+    );
+
+    let lista = srv.acesso.listar_aparelhos();
+    assert_eq!(lista.len(), 1);
+    assert_eq!(lista[0].aparelho_id, aparelho_id);
+    assert_eq!(lista[0].nome, "SM A155M");
+
+    // Autentica na mesma conexão e processa toque normalmente.
+    autenticar_em_ws(&mut ws, &desafio, &aparelho_id, &chave).await;
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 1, 1,
+    )))
+    .await
+    .expect("enviar toque após pareamento USB");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado { seq: 1, ok: true }
+    );
+
+    // Reuso do mesmo segredo USB em outra conexão deve ser recusado.
+    let mut ws_reuso = conectar_ws(srv.porta).await.expect("conectar WS 2");
+    let _ = ler_ola(&mut ws_reuso).await;
+    ws_reuso
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "parear",
+                "segredo": convite.segredo(),
+                "nome": "Outro",
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("enviar reuso");
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_reuso).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+
+    let _ = ws.close(None).await;
+    let _ = ws_reuso.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn convite_usb_recusa_codigo_expira_e_nao_invalida_convite_qr_ativo() {
+    let srv = ServidorTeste::iniciar_com_seguranca(ConfigSeguranca {
+        validade_convite: Duration::from_millis(80),
+        prazo_confirmacao: Duration::from_secs(5),
+        prazo_autenticacao: Duration::from_secs(5),
+    })
+    .await;
+
+    // 1) Convite USB expirado falha com PareamentoInvalido.
+    let expirado = srv.acesso.criar_convite_usb("Pixel 8").unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut ws_exp = conectar_ws(srv.porta).await.unwrap();
+    let _ = ler_ola(&mut ws_exp).await;
+    ws_exp
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "parear",
+                "segredo": expirado.segredo(),
+                "nome": "Celular",
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_exp).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+
+    // 2) Tentativa por código não pareia quando apenas convite USB existe.
+    let _usb = srv.acesso.criar_convite_usb("Pixel 8").unwrap();
+    ws_exp
+        .send(Message::text(
+            r#"{"tipo":"parear","codigo":"000000000000","nome":"Celular"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws_exp).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::PareamentoInvalido,
+        }
+    );
+    let _ = ws_exp.close(None).await;
+
+    // 3) Convite QR criado antes do convite USB continua exigindo confirmação no PC.
+    let srv_longo = ServidorTeste::iniciar().await;
+    let mut srv_longo = srv_longo;
+    let (convite_qr, _) = srv_longo.acesso.criar_convite().unwrap();
+    let _convite_usb = srv_longo.acesso.criar_convite_usb("Galaxy").unwrap();
+
+    let mut ws_qr = conectar_ws(srv_longo.porta).await.unwrap();
+    let _ = ler_ola(&mut ws_qr).await;
+    ws_qr
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "parear",
+                "segredo": convite_qr.segredo(),
+                "nome": "iPhone",
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws_qr).await,
+        MensagemServidor::AguardandoConfirmacao
+    ));
+    let pedido_id = match srv_longo.eventos.recv().await.unwrap() {
+        EventoPainel::PedidoPareamento { pedido_id, nome } => {
+            assert_eq!(nome, "iPhone");
+            pedido_id
+        }
+        outro => panic!("esperava PedidoPareamento para convite QR, recebeu {outro:?}"),
+    };
+    srv_longo.acesso.responder_pedido(&pedido_id, true).unwrap();
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws_qr).await,
+        MensagemServidor::Pareado { .. }
+    ));
+
+    let _ = ws_qr.close(None).await;
+    srv.encerrar().await;
+    srv_longo.encerrar().await;
+}

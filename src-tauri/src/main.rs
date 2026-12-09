@@ -32,6 +32,13 @@ struct PedidoPareamentoEncerradoEvento {
     pedido_id: String,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AparelhoPareadoEvento {
+    aparelho_id: String,
+    nome: String,
+}
+
 #[tauri::command]
 async fn estado(controle: State<'_, Controle>) -> Result<Estado, String> {
     Ok(controle.estado().await)
@@ -60,10 +67,7 @@ async fn listar_usb() -> Result<Vec<Aparelho>, String> {
 
 #[tauri::command]
 async fn conectar_usb(serial: String, controle: State<'_, Controle>) -> Result<(), String> {
-    let porta = controle.porta_local().await?;
-    usb::conectar(&AdbDoSistema, &serial, porta)
-        .await
-        .map_err(|e| e.to_string())
+    controle.conectar_usb(&AdbDoSistema, &serial).await
 }
 
 #[tauri::command]
@@ -133,6 +137,12 @@ fn main() {
                             let _ = janela.emit(
                                 "pedido_pareamento_encerrado",
                                 PedidoPareamentoEncerradoEvento { pedido_id },
+                            );
+                        }
+                        EventoPainel::AparelhoPareado { aparelho_id, nome } => {
+                            let _ = janela.emit(
+                                "aparelho_pareado",
+                                AparelhoPareadoEvento { aparelho_id, nome },
                             );
                         }
                     }

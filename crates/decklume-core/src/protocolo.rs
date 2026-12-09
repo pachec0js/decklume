@@ -31,6 +31,10 @@ pub enum EventoPainel {
     PedidoPareamentoEncerrado {
         pedido_id: String,
     },
+    AparelhoPareado {
+        aparelho_id: String,
+        nome: String,
+    },
 }
 
 /// Mensagem enviada pelo celular para o PC.

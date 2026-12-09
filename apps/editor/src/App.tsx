@@ -15,6 +15,11 @@ interface Toque {
   hora: string;
 }
 
+interface ConviteAtivo {
+  dados: ConvitePareamento;
+  restante: number;
+}
+
 const MAXIMO_TOQUES = 8;
 
 const TEXTO_APARELHO: Record<Aparelho['estado'], string> = {
@@ -36,8 +41,7 @@ export function App() {
   const [ipEscolhido, setIpEscolhido] = useState('');
   const [aparelhos, setAparelhos] = useState<Aparelho[]>([]);
   const [pareados, setPareados] = useState<AparelhoPareado[]>([]);
-  const [convite, setConvite] = useState<ConvitePareamento | null>(null);
-  const [restanteConvite, setRestanteConvite] = useState(0);
+  const [conviteAtivo, setConviteAtivo] = useState<ConviteAtivo | null>(null);
   const [pedidoPendente, setPedidoPendente] = useState<PedidoPareamento | null>(null);
   const [confirmandoRevogacaoId, setConfirmandoRevogacaoId] = useState<string | null>(null);
   const [toques, setToques] = useState<Toque[]>([]);
@@ -83,6 +87,10 @@ export function App() {
       if (!ativo) return;
       setPedidoPendente((atual) => (atual?.pedidoId === pedidoId ? null : atual));
     });
+    const pararAparelhoPareado = api.aoParearAparelho(() => {
+      if (!ativo) return;
+      atualizarPareados().catch((erro: unknown) => ativo && setErroPareamento(textoDoErro(erro)));
+    });
 
     const falhar = (erro: unknown) => {
       if (ativo) setErroGeral(textoDoErro(erro));
@@ -90,6 +98,7 @@ export function App() {
     pararToque.catch(falhar);
     pararPedido.catch(falhar);
     pararEncerramento.catch(falhar);
+    pararAparelhoPareado.catch(falhar);
 
     api.estado().then((valor) => ativo && setEstado(valor), falhar);
     atualizarRedes().catch((erro: unknown) => ativo && setErroWifi(textoDoErro(erro)));
@@ -103,28 +112,28 @@ export function App() {
       pararToque.then((cancelar) => cancelar()).catch(() => undefined);
       pararPedido.then((cancelar) => cancelar()).catch(() => undefined);
       pararEncerramento.then((cancelar) => cancelar()).catch(() => undefined);
+      pararAparelhoPareado.then((cancelar) => cancelar()).catch(() => undefined);
     };
   }, [atualizarPareados, atualizarRedes]);
 
+  const dadosConvite = conviteAtivo?.dados ?? null;
+
   useEffect(() => {
-    if (convite === null) {
-      setRestanteConvite(0);
+    if (dadosConvite === null) {
       return;
     }
 
-    setRestanteConvite(convite.validadeSegundos);
     const intervalo = setInterval(() => {
-      setRestanteConvite((atual) => {
-        if (atual <= 1) {
-          setConvite(null);
-          return 0;
+      setConviteAtivo((atual) => {
+        if (atual === null || atual.restante <= 1) {
+          return null;
         }
-        return atual - 1;
+        return { dados: atual.dados, restante: atual.restante - 1 };
       });
     }, 1000);
 
     return () => clearInterval(intervalo);
-  }, [convite]);
+  }, [dadosConvite]);
 
   const executar = async (
     definirErro: (erro: string | null) => void,
@@ -154,13 +163,13 @@ export function App() {
   const iniciarPareamento = () =>
     executar(setErroPareamento, async () => {
       const novo = await api.criarConvite();
-      setConvite(novo);
+      setConviteAtivo({ dados: novo, restante: novo.validadeSegundos });
     });
 
   const cancelarPareamento = () =>
     executar(setErroPareamento, async () => {
       await api.cancelarConvite();
-      setConvite(null);
+      setConviteAtivo(null);
       setPedidoPendente(null);
     });
 
@@ -170,7 +179,7 @@ export function App() {
     return executar(setErroPareamento, async () => {
       await api.responderPareamento(id, aceitar);
       setPedidoPendente(null);
-      setConvite(null);
+      setConviteAtivo(null);
       if (aceitar) {
         await atualizarPareados();
       }
@@ -300,9 +309,10 @@ export function App() {
                 disabled={ocupado}
                 onClick={() =>
                   executar(setErroWifi, async () => {
-                    if (convite !== null) {
+                    if (conviteAtivo !== null) {
                       await api.cancelarConvite();
-                      setConvite(null);
+                      setConviteAtivo(null);
+                      setPedidoPendente(null);
                     }
                     await api.desligarWifi();
                   })
@@ -333,9 +343,9 @@ export function App() {
                   disabled={ocupado || ipEscolhido === ''}
                   onClick={() =>
                     executar(setErroWifi, async () => {
-                      if (convite !== null) {
+                      if (conviteAtivo !== null) {
                         await api.cancelarConvite();
-                        setConvite(null);
+                        setConviteAtivo(null);
                       }
                       await api.ligarWifi(ipEscolhido);
                     })
@@ -361,15 +371,16 @@ export function App() {
       <div className="colunas">
         <section aria-labelledby="titulo-parear">
           <h2 id="titulo-parear">Parear aparelho</h2>
-          {convite === null ? (
+          {conviteAtivo === null ? (
             <>
               <p>
-                Gere um convite temporário para conectar um novo celular por QR code ou código de
-                12 caracteres.
+                {urlWifi === null
+                  ? 'Ligue o Wi-Fi para parear pelo QR. Pelo cabo, use Conectar.'
+                  : 'Gere um convite temporário para conectar um novo celular por QR code ou código de 12 caracteres.'}
               </p>
               <button
                 type="button"
-                disabled={ocupado || semServidor}
+                disabled={ocupado || semServidor || urlWifi === null}
                 onClick={iniciarPareamento}
               >
                 Gerar convite de pareamento
@@ -379,15 +390,15 @@ export function App() {
             <div className="painel-convite">
               <img
                 className="qr-imagem"
-                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(convite.qrSvg)}`}
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(conviteAtivo.dados.qrSvg)}`}
                 alt="QR code para pareamento"
               />
               <div className="dados-convite">
                 <p>Ou digite este código no celular:</p>
                 <p className="codigo-pareamento" data-testid="codigo-pareamento">
-                  {convite.codigo}
+                  {conviteAtivo.dados.codigo}
                 </p>
-                <p data-testid="contagem-convite">Expira em {restanteConvite} s</p>
+                <p data-testid="contagem-convite">Expira em {conviteAtivo.restante} s</p>
                 <button
                   type="button"
                   className="discreto"

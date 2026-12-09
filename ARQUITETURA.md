@@ -80,7 +80,7 @@ O painel aciona coisas no PC, então este é o ponto mais sensível.
 
 1. **O celular nunca envia comandos.** Envia só o ID de um botão; o que ele faz está na configuração do PC. Criar ou editar ações só é possível na janela do PC.
 2. **Programas sem shell:** executável e argumentos separados, sem `sh -c` nem `cmd /c`. Sites aceitam só `http` e `https`.
-3. **Pareamento:** segredo aleatório de uso único, válido por 2 minutos. Vai no fragmento `#` da URL do QR, que não é enviado na requisição HTTP. Há também um código digitável de 12 caracteres, porque o app da Tela de Início do iPhone pode não compartilhar dados com o Safari. O PC pede confirmação.
+3. **Pareamento:** segredo aleatório de uso único, válido por 2 minutos. Vai no fragmento `#` da URL do QR, que não é enviado na requisição HTTP. Há também um código digitável de 12 caracteres, porque o app da Tela de Início do iPhone pode não compartilhar dados com o Safari. O PC pede confirmação. **Exceção USB (Fabio, 09/12/2026):** ao clicar em Conectar no PC, o app cria um convite USB de uso único e abre o navegador do celular por `adb` já com `#p=<segredo>`; esse convite pareia sem código e sem confirmação, com o nome do modelo lido por `adb`. A porta do cabo também é alcançável por outros apps do celular, por isso a conexão USB em si não dá confiança: só o segredo dá.
 4. **Sessão:** cada aparelho tem sua chave. Desafio-resposta HMAC-SHA256 ao conectar, e cada mensagem leva contador e HMAC contra repetição. No celular usa `@noble/hashes`, porque WebCrypto também exige contexto seguro.
 5. **Origem:** o servidor valida `Host` e `Origin`, contra sites maliciosos e DNS rebinding.
 6. **Limites:** tamanho de mensagem, taxa de toques e tentativas de pareamento.

@@ -590,6 +590,27 @@ async fn tratar_mensagem_nao_autenticada(
                         resetar_prazo: false,
                     }
                 }
+                ResultadoInicioPareamento::PareadoDireto { resumo, chave } => {
+                    let _ = estado.emissor.try_send(EventoPainel::AparelhoPareado {
+                        aparelho_id: resumo.aparelho_id.clone(),
+                        nome: resumo.nome,
+                    });
+                    let ok = enviar(
+                        socket,
+                        &MensagemServidor::Pareado {
+                            aparelho_id: resumo.aparelho_id,
+                            chave: chave.como_base64url(),
+                        },
+                    )
+                    .await;
+                    if ok {
+                        ResultadoPreAuth::Continuar {
+                            resetar_prazo: true,
+                        }
+                    } else {
+                        ResultadoPreAuth::Encerrar
+                    }
+                }
                 ResultadoInicioPareamento::AguardandoConfirmacao {
                     pedido_id,
                     nome,

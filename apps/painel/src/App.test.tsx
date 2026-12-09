@@ -209,12 +209,12 @@ describe('Painel Decklume', () => {
     vi.restoreAllMocks();
   });
 
-  it('lê #p=<segredo>, apaga o fragmento com history.replaceState, aguarda confirmação e grava credencial', () => {
+  it('lê #p=<segredo>, apaga o fragmento com history.replaceState, pareia automaticamente sem formulário e grava credencial', () => {
     const replaceSpy = vi.spyOn(window.history, 'replaceState');
     window.history.replaceState(null, '', '/#p=segredo_qr_1234567890');
     replaceSpy.mockClear();
 
-    render(
+    const { container } = render(
       <StrictMode>
         <App />
       </StrictMode>,
@@ -222,12 +222,10 @@ describe('Painel Decklume', () => {
 
     expect(replaceSpy).toHaveBeenCalledWith(null, '', '/');
     expect(window.location.hash).toBe('');
-    expect(WebSocketFalso.instancias).toHaveLength(0);
-
-    const inputNome = screen.getByLabelText('Nome do aparelho') as HTMLInputElement;
-    expect(inputNome.value).toBe('Pixel 8');
-    fireEvent.change(inputNome, { target: { value: 'Meu Pixel' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Parear' }));
+    expect(container.querySelector('form')).toBeNull();
+    expect(screen.queryByLabelText('Nome do aparelho')).toBeNull();
+    expect(screen.queryByLabelText('Código de pareamento')).toBeNull();
+    expect(screen.getByText('Pareando...')).toBeTruthy();
 
     expect(WebSocketFalso.instancias.length).toBeGreaterThanOrEqual(1);
     const ws = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
@@ -243,7 +241,7 @@ describe('Painel Decklume', () => {
     expect(JSON.parse(ws.enviados[0]!)).toEqual({
       tipo: 'parear',
       segredo: 'segredo_qr_1234567890',
-      nome: 'Meu Pixel',
+      nome: 'Pixel 8',
     });
 
     act(() => {
@@ -278,6 +276,106 @@ describe('Painel Decklume', () => {
     act(() => {
       ws.simularMensagem({ tipo: 'autenticado' });
     });
+    expect(botaoToque.disabled).toBe(false);
+  });
+
+  it('pareia convite USB com #p= direto sem aguardando_confirmacao nem formulário e apaga fragmento', () => {
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+    window.history.replaceState(null, '', '/#p=segredo_usb_1234567890');
+    replaceSpy.mockClear();
+
+    const { container } = render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    expect(replaceSpy).toHaveBeenCalledWith(null, '', '/');
+    expect(window.location.hash).toBe('');
+    expect(container.querySelector('form')).toBeNull();
+    expect(screen.queryByLabelText('Nome do aparelho')).toBeNull();
+    expect(screen.queryByLabelText('Código de pareamento')).toBeNull();
+
+    const ws = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
+    act(() => {
+      ws.simularAbertura();
+      ws.simularMensagem({
+        tipo: 'ola',
+        versaoProtocolo: 2,
+        desafio: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      });
+    });
+
+    expect(JSON.parse(ws.enviados[0]!)).toEqual({
+      tipo: 'parear',
+      segredo: 'segredo_usb_1234567890',
+      nome: 'Pixel 8',
+    });
+
+    act(() => {
+      ws.simularMensagem({
+        tipo: 'pareado',
+        aparelhoId: APARELHO_ID_TESTE,
+        chave: CHAVE_TESTE,
+      });
+    });
+
+    expect(
+      JSON.parse(window.localStorage.getItem(CHAVE_STORAGE_APARELHO)!),
+    ).toEqual({
+      aparelhoId: APARELHO_ID_TESTE,
+      chave: CHAVE_TESTE,
+    });
+    expect(JSON.parse(ws.enviados[1]!)).toMatchObject({
+      tipo: 'autenticar',
+      aparelhoId: APARELHO_ID_TESTE,
+    });
+
+    act(() => {
+      ws.simularMensagem({ tipo: 'autenticado' });
+    });
+
+    const botaoToque = screen.getByRole('button', {
+      name: 'Testar toque',
+    }) as HTMLButtonElement;
+    expect(botaoToque.disabled).toBe(false);
+    expect(screen.getByTestId('status-conexao').textContent).toBe('Conectado');
+  });
+
+  it('com credencial válida já gravada e #p= na URL, apaga fragmento e autentica direto sem parear', () => {
+    configurarCredencialSalva();
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+    window.history.replaceState(null, '', '/#p=segredo_usb_ignorado_1234');
+    replaceSpy.mockClear();
+
+    render(<App />);
+
+    expect(replaceSpy).toHaveBeenCalledWith(null, '', '/');
+    expect(window.location.hash).toBe('');
+
+    const ws = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
+    act(() => {
+      ws.simularAbertura();
+      ws.simularMensagem({
+        tipo: 'ola',
+        versaoProtocolo: 2,
+        desafio: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      });
+    });
+
+    expect(ws.enviados).toHaveLength(1);
+    expect(JSON.parse(ws.enviados[0]!)).toMatchObject({
+      tipo: 'autenticar',
+      aparelhoId: APARELHO_ID_TESTE,
+    });
+
+    act(() => {
+      ws.simularMensagem({ tipo: 'autenticado' });
+    });
+
+    const botaoToque = screen.getByRole('button', {
+      name: 'Testar toque',
+    }) as HTMLButtonElement;
     expect(botaoToque.disabled).toBe(false);
   });
 

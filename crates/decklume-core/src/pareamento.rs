@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::aparelhos::{
     ArmazenamentoAparelhos, ChaveAparelho, ErroArmazenamento, ResumoAparelho, agora_unix_segundos,
+    limpar_nome_aparelho,
 };
 use crate::limitador::LimitadorTaxa;
 use crate::sessao::{SessaoAutenticada, verificar_prova_autenticacao};
@@ -42,6 +43,9 @@ const TAMANHO_ID_PEDIDO: usize = 16;
 
 /// Alfabeto Crockford base32 sem `I`, `L`, `O` e `U`.
 pub const ALFABETO_CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Nome usado quando não é possível ler `ro.product.model` do aparelho USB.
+pub const NOME_PADRAO_USB: &str = "Celular USB";
 
 /// Prazos configuráveis de segurança (úteis também para testes determinísticos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +100,41 @@ impl fmt::Debug for ConviteCriado {
     }
 }
 
+/// Convite USB recém-criado para abertura automática pelo `adb` (sem código digitável).
+#[derive(Clone)]
+pub struct ConviteUsbCriado {
+    segredo: String,
+    nome_aparelho: String,
+    validade_segundos: u64,
+}
+
+impl ConviteUsbCriado {
+    /// Segredo em base64url para o fragmento `#p=<segredo>` da URL aberta no celular.
+    pub fn segredo(&self) -> &str {
+        &self.segredo
+    }
+
+    /// Nome do aparelho definido pelo PC (limpo ou fallback `"Celular USB"`).
+    pub fn nome_aparelho(&self) -> &str {
+        &self.nome_aparelho
+    }
+
+    /// Tempo de validade em segundos.
+    pub fn validade_segundos(&self) -> u64 {
+        self.validade_segundos
+    }
+}
+
+impl fmt::Debug for ConviteUsbCriado {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConviteUsbCriado")
+            .field("segredo", &"[oculto]")
+            .field("nome_aparelho", &self.nome_aparelho)
+            .field("validade_segundos", &self.validade_segundos)
+            .finish()
+    }
+}
+
 /// Credencial apresentada pelo celular no comando `parear`.
 #[derive(Clone)]
 pub enum TentativaPareamento {
@@ -144,6 +183,35 @@ pub enum ResultadoInicioPareamento {
         decisao_rx: oneshot::Receiver<DecisaoPareamento>,
         prazo: Duration,
     },
+    PareadoDireto {
+        resumo: ResumoAparelho,
+        chave: ChaveAparelho,
+    },
+}
+
+impl fmt::Debug for ResultadoInicioPareamento {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LimiteExcedido => f.write_str("ResultadoInicioPareamento::LimiteExcedido"),
+            Self::Invalido => f.write_str("ResultadoInicioPareamento::Invalido"),
+            Self::AguardandoConfirmacao {
+                pedido_id,
+                nome,
+                prazo,
+                ..
+            } => f
+                .debug_struct("ResultadoInicioPareamento::AguardandoConfirmacao")
+                .field("pedido_id", pedido_id)
+                .field("nome", nome)
+                .field("prazo", prazo)
+                .finish(),
+            Self::PareadoDireto { resumo, chave } => f
+                .debug_struct("ResultadoInicioPareamento::PareadoDireto")
+                .field("resumo", resumo)
+                .field("chave", chave)
+                .finish(),
+        }
+    }
 }
 
 /// Erros ao criar convite ou responder a um pedido de pareamento.
@@ -174,6 +242,13 @@ struct ConviteAtivo {
     reservado: Option<PedidoReservado>,
 }
 
+struct ConviteUsbAtivo {
+    segredo_bytes: [u8; TAMANHO_SEGREDO_PAREAMENTO],
+    nome_aparelho: String,
+    expira_em: Instant,
+    tentativas_erradas: u8,
+}
+
 struct SessaoAtiva {
     id_sessao: u64,
     aparelho_id: String,
@@ -198,7 +273,9 @@ impl Drop for RegistroSessaoAtiva {
 
 struct EstadoInternoAcesso {
     aparelhos: ArmazenamentoAparelhos,
-    convite: Option<ConviteAtivo>,
+    /// Convites QR e USB são independentes: no máximo um de cada fica ativo por vez.
+    convite_qr: Option<ConviteAtivo>,
+    convite_usb: Option<ConviteUsbAtivo>,
     limitador_pareamento: LimitadorTaxa,
     sessoes_ativas: Vec<SessaoAtiva>,
     proximo_id_sessao: u64,
@@ -233,7 +310,8 @@ impl ControleAcesso {
         Ok(Self {
             estado: Mutex::new(EstadoInternoAcesso {
                 aparelhos,
-                convite: None,
+                convite_qr: None,
+                convite_usb: None,
                 limitador_pareamento: LimitadorTaxa::new(
                     LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO,
                     Duration::from_secs(60),
@@ -250,14 +328,15 @@ impl ControleAcesso {
         self.config.prazo_autenticacao
     }
 
-    /// Cria um novo convite de pareamento, invalidando qualquer convite ou pedido anterior.
+    /// Cria um novo convite QR de pareamento, invalidando apenas o convite/pedido QR anterior.
     ///
+    /// Convites QR e USB são independentes (no máximo um de cada ativo por vez).
     /// Retorna o convite criado e, se havia um pedido pendente, o ID desse pedido recusado.
     pub fn criar_convite(&self) -> Result<(ConviteCriado, Option<String>), ErroPareamento> {
         self.criar_convite_em(Instant::now())
     }
 
-    /// Variante pura para criação de convite com instante explícito.
+    /// Variante pura para criação de convite QR com instante explícito.
     pub fn criar_convite_em(
         &self,
         agora: Instant,
@@ -269,9 +348,9 @@ impl ControleAcesso {
         let codigo = formatar_codigo_crockford(&codigo_bytes);
 
         let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
-        let pedido_cancelado = descartar_convite(&mut estado.convite);
+        let pedido_cancelado = descartar_convite(&mut estado.convite_qr);
 
-        estado.convite = Some(ConviteAtivo {
+        estado.convite_qr = Some(ConviteAtivo {
             segredo_bytes,
             codigo_bytes,
             expira_em: agora + self.config.validade_convite,
@@ -289,10 +368,50 @@ impl ControleAcesso {
         ))
     }
 
-    /// Cancela o convite ativo e recusa eventual pedido pendente.
+    /// Cria um convite USB de uso único, substituindo apenas eventual convite USB anterior.
+    pub fn criar_convite_usb(
+        &self,
+        nome_aparelho: &str,
+    ) -> Result<ConviteUsbCriado, ErroPareamento> {
+        self.criar_convite_usb_em(nome_aparelho, Instant::now())
+    }
+
+    /// Variante pura para criação de convite USB com instante explícito.
+    pub fn criar_convite_usb_em(
+        &self,
+        nome_aparelho: &str,
+        agora: Instant,
+    ) -> Result<ConviteUsbCriado, ErroPareamento> {
+        let segredo_bytes = gerar_segredo()?;
+        let segredo = URL_SAFE_NO_PAD.encode(segredo_bytes);
+        let nome_limpo =
+            limpar_nome_aparelho(nome_aparelho).unwrap_or_else(|| NOME_PADRAO_USB.to_owned());
+
+        let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
+        estado.convite_usb = Some(ConviteUsbAtivo {
+            segredo_bytes,
+            nome_aparelho: nome_limpo.clone(),
+            expira_em: agora + self.config.validade_convite,
+            tentativas_erradas: 0,
+        });
+
+        Ok(ConviteUsbCriado {
+            segredo,
+            nome_aparelho: nome_limpo,
+            validade_segundos: self.config.validade_convite.as_secs(),
+        })
+    }
+
+    /// Cancela o convite QR ativo e recusa eventual pedido pendente.
     pub fn cancelar_convite(&self) -> Option<String> {
         let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
-        descartar_convite(&mut estado.convite)
+        descartar_convite(&mut estado.convite_qr)
+    }
+
+    /// Cancela o convite USB ativo, caso exista.
+    pub fn cancelar_convite_usb(&self) {
+        let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
+        estado.convite_usb = None;
     }
 
     /// Valida uma tentativa de pareamento recebida do celular, usando o instante informado.
@@ -308,47 +427,79 @@ impl ControleAcesso {
             return ResultadoInicioPareamento::LimiteExcedido;
         }
 
-        let Some(convite) = estado.convite.as_mut() else {
-            return ResultadoInicioPareamento::Invalido;
-        };
+        limpar_convites_expirados(&mut estado, agora);
 
-        if agora >= convite.expira_em {
-            descartar_convite(&mut estado.convite);
-            return ResultadoInicioPareamento::Invalido;
-        }
+        match tentativa {
+            TentativaPareamento::Codigo(bruto) => {
+                let Some(convite_qr) = estado.convite_qr.as_mut() else {
+                    return ResultadoInicioPareamento::Invalido;
+                };
+                if convite_qr.reservado.is_some() {
+                    return ResultadoInicioPareamento::Invalido;
+                }
 
-        if let Some(reservado) = &convite.reservado {
-            if agora >= reservado.expira_em {
-                descartar_convite(&mut estado.convite);
+                let corresponde = normalizar_codigo_crockford(&bruto)
+                    .is_some_and(|norm| bool::from(convite_qr.codigo_bytes.ct_eq(&norm)));
+
+                if !corresponde {
+                    convite_qr.tentativas_erradas = convite_qr.tentativas_erradas.saturating_add(1);
+                    if convite_qr.tentativas_erradas >= MAX_TENTATIVAS_ERRADAS_CONVITE {
+                        estado.convite_qr = None;
+                    }
+                    return ResultadoInicioPareamento::Invalido;
+                }
+
+                reservar_convite_qr(convite_qr, nome, agora + self.config.prazo_confirmacao)
             }
-            return ResultadoInicioPareamento::Invalido;
-        }
+            TentativaPareamento::Segredo(bruto) => {
+                let segredo_decodificado = decodificar_segredo(&bruto);
+                let bate_usb = segredo_decodificado.is_some_and(|arr| {
+                    estado
+                        .convite_usb
+                        .as_ref()
+                        .is_some_and(|usb| bool::from(usb.segredo_bytes.ct_eq(&arr)))
+                });
+                let bate_qr = segredo_decodificado.is_some_and(|arr| {
+                    estado.convite_qr.as_ref().is_some_and(|qr| {
+                        qr.reservado.is_none() && bool::from(qr.segredo_bytes.ct_eq(&arr))
+                    })
+                });
 
-        if !tentativa_corresponde(convite, &tentativa) {
-            convite.tentativas_erradas = convite.tentativas_erradas.saturating_add(1);
-            if convite.tentativas_erradas >= MAX_TENTATIVAS_ERRADAS_CONVITE {
-                estado.convite = None;
+                if bate_usb {
+                    let Some(convite_usb) = estado.convite_usb.take() else {
+                        return ResultadoInicioPareamento::Invalido;
+                    };
+                    return match estado
+                        .aparelhos
+                        .adicionar(convite_usb.nome_aparelho, agora_unix_segundos())
+                    {
+                        Ok((resumo, chave)) => {
+                            ResultadoInicioPareamento::PareadoDireto { resumo, chave }
+                        }
+                        Err(erro) => {
+                            tracing::warn!(
+                                ?erro,
+                                "não foi possível persistir o aparelho pareado por USB"
+                            );
+                            ResultadoInicioPareamento::Invalido
+                        }
+                    };
+                }
+
+                if bate_qr {
+                    let Some(convite_qr) = estado.convite_qr.as_mut() else {
+                        return ResultadoInicioPareamento::Invalido;
+                    };
+                    return reservar_convite_qr(
+                        convite_qr,
+                        nome,
+                        agora + self.config.prazo_confirmacao,
+                    );
+                }
+
+                registrar_tentativa_errada_segredo(&mut estado);
+                ResultadoInicioPareamento::Invalido
             }
-            return ResultadoInicioPareamento::Invalido;
-        }
-
-        let Ok(pedido_id) = gerar_pedido_id() else {
-            return ResultadoInicioPareamento::Invalido;
-        };
-
-        let (decisao_tx, decisao_rx) = oneshot::channel();
-        convite.reservado = Some(PedidoReservado {
-            pedido_id: pedido_id.clone(),
-            nome: nome.clone(),
-            expira_em: agora + self.config.prazo_confirmacao,
-            decisao_tx,
-        });
-
-        ResultadoInicioPareamento::AguardandoConfirmacao {
-            pedido_id,
-            nome,
-            decisao_rx,
-            prazo: self.config.prazo_confirmacao,
         }
     }
 
@@ -371,7 +522,7 @@ impl ControleAcesso {
         let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
 
         let (expirado, nome_aparelho) = {
-            let Some(convite) = estado.convite.as_ref() else {
+            let Some(convite) = estado.convite_qr.as_ref() else {
                 return Err(ErroPareamento::PedidoNaoEncontrado);
             };
             let Some(reservado) = convite.reservado.as_ref() else {
@@ -385,12 +536,12 @@ impl ControleAcesso {
         };
 
         if expirado {
-            descartar_convite(&mut estado.convite);
+            descartar_convite(&mut estado.convite_qr);
             return Err(ErroPareamento::PedidoExpirado);
         }
 
         if !aceitar {
-            descartar_convite(&mut estado.convite);
+            descartar_convite(&mut estado.convite_qr);
             return Ok(None);
         }
 
@@ -398,7 +549,7 @@ impl ControleAcesso {
             .aparelhos
             .adicionar(nome_aparelho, agora_unix_segundos())?;
 
-        if let Some(convite) = estado.convite.take()
+        if let Some(convite) = estado.convite_qr.take()
             && let Some(reservado) = convite.reservado
         {
             let _ = reservado.decisao_tx.send(DecisaoPareamento::Aceito {
@@ -414,12 +565,12 @@ impl ControleAcesso {
     pub fn expirar_ou_cancelar_pedido(&self, pedido_id: &str) {
         let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
         let corresponde = estado
-            .convite
+            .convite_qr
             .as_ref()
             .and_then(|c| c.reservado.as_ref())
             .is_some_and(|r| r.pedido_id == pedido_id);
         if corresponde {
-            descartar_convite(&mut estado.convite);
+            descartar_convite(&mut estado.convite_qr);
         }
     }
 
@@ -492,33 +643,80 @@ impl ControleAcesso {
     }
 }
 
+fn limpar_convites_expirados(estado: &mut EstadoInternoAcesso, agora: Instant) {
+    let qr_expirado = estado.convite_qr.as_ref().is_some_and(|convite| {
+        agora >= convite.expira_em
+            || convite
+                .reservado
+                .as_ref()
+                .is_some_and(|reservado| agora >= reservado.expira_em)
+    });
+    if qr_expirado {
+        descartar_convite(&mut estado.convite_qr);
+    }
+
+    if estado
+        .convite_usb
+        .as_ref()
+        .is_some_and(|convite| agora >= convite.expira_em)
+    {
+        estado.convite_usb = None;
+    }
+}
+
+fn reservar_convite_qr(
+    convite_qr: &mut ConviteAtivo,
+    nome: String,
+    expira_em: Instant,
+) -> ResultadoInicioPareamento {
+    let Ok(pedido_id) = gerar_pedido_id() else {
+        return ResultadoInicioPareamento::Invalido;
+    };
+    let prazo = expira_em.saturating_duration_since(Instant::now());
+    let (decisao_tx, decisao_rx) = oneshot::channel();
+    convite_qr.reservado = Some(PedidoReservado {
+        pedido_id: pedido_id.clone(),
+        nome: nome.clone(),
+        expira_em,
+        decisao_tx,
+    });
+
+    ResultadoInicioPareamento::AguardandoConfirmacao {
+        pedido_id,
+        nome,
+        decisao_rx,
+        prazo,
+    }
+}
+
+fn registrar_tentativa_errada_segredo(estado: &mut EstadoInternoAcesso) {
+    if let Some(convite_usb) = estado.convite_usb.as_mut() {
+        convite_usb.tentativas_erradas = convite_usb.tentativas_erradas.saturating_add(1);
+        if convite_usb.tentativas_erradas >= MAX_TENTATIVAS_ERRADAS_CONVITE {
+            estado.convite_usb = None;
+        }
+    }
+    if let Some(convite_qr) = estado.convite_qr.as_mut()
+        && convite_qr.reservado.is_none()
+    {
+        convite_qr.tentativas_erradas = convite_qr.tentativas_erradas.saturating_add(1);
+        if convite_qr.tentativas_erradas >= MAX_TENTATIVAS_ERRADAS_CONVITE {
+            estado.convite_qr = None;
+        }
+    }
+}
+
+fn decodificar_segredo(bruto: &str) -> Option<[u8; TAMANHO_SEGREDO_PAREAMENTO]> {
+    let decodificado = URL_SAFE_NO_PAD.decode(bruto).ok()?;
+    decodificado.try_into().ok()
+}
+
 fn descartar_convite(convite: &mut Option<ConviteAtivo>) -> Option<String> {
     let anterior = convite.take()?;
     let reservado = anterior.reservado?;
     let pedido_id = reservado.pedido_id;
     let _ = reservado.decisao_tx.send(DecisaoPareamento::Recusado);
     Some(pedido_id)
-}
-
-fn tentativa_corresponde(convite: &ConviteAtivo, tentativa: &TentativaPareamento) -> bool {
-    match tentativa {
-        TentativaPareamento::Segredo(bruto) => {
-            let Ok(decodificado) = URL_SAFE_NO_PAD.decode(bruto) else {
-                return false;
-            };
-            let Ok(arr): Result<[u8; TAMANHO_SEGREDO_PAREAMENTO], _> = decodificado.try_into()
-            else {
-                return false;
-            };
-            bool::from(convite.segredo_bytes.ct_eq(&arr))
-        }
-        TentativaPareamento::Codigo(bruto) => {
-            let Some(normalizado) = normalizar_codigo_crockford(bruto) else {
-                return false;
-            };
-            bool::from(convite.codigo_bytes.ct_eq(&normalizado))
-        }
-    }
 }
 
 fn gerar_segredo() -> Result<[u8; TAMANHO_SEGREDO_PAREAMENTO], ErroPareamento> {
@@ -819,8 +1017,154 @@ mod tests {
         let chave_b64 = chave.como_base64url();
         let decisao = DecisaoPareamento::Aceito {
             aparelho_id: "ap-1".to_owned(),
-            chave,
+            chave: chave.clone(),
         };
         assert!(!format!("{decisao:?}").contains(&chave_b64));
+
+        let convite_usb = acesso.criar_convite_usb("Pixel 8").unwrap();
+        let segredo_usb = convite_usb.segredo().to_owned();
+        assert!(!format!("{convite_usb:?}").contains(&segredo_usb));
+
+        let res_usb = acesso.iniciar_pareamento(
+            TentativaPareamento::Segredo(segredo_usb.clone()),
+            "Outro Nome".to_owned(),
+            Instant::now(),
+        );
+        let dbg_res = format!("{res_usb:?}");
+        assert!(dbg_res.contains("PareadoDireto"));
+        assert!(!dbg_res.contains(&chave_b64));
+        if let ResultadoInicioPareamento::PareadoDireto { chave: c, .. } = res_usb {
+            assert!(!dbg_res.contains(&c.como_base64url()));
+        } else {
+            panic!("esperava PareadoDireto");
+        }
+    }
+
+    #[test]
+    fn convite_usb_pareia_direto_com_nome_do_pc_uso_unico_expira_e_nao_aceita_codigo() {
+        let (_dir, acesso) = criar_acesso();
+        let t0 = Instant::now();
+
+        // 1) Nome limpo do PC prevalece sobre o nome enviado pelo celular e uso é único.
+        let convite_1 = acesso
+            .criar_convite_usb_em("  SM \n A155M \x07 ", t0)
+            .unwrap();
+        assert_eq!(convite_1.nome_aparelho(), "SM A155M");
+        assert_eq!(convite_1.validade_segundos(), VALIDADE_CONVITE.as_secs());
+
+        match acesso.iniciar_pareamento(
+            TentativaPareamento::Segredo(convite_1.segredo().to_owned()),
+            "Nome Falso Do Celular".to_owned(),
+            t0 + Duration::from_secs(1),
+        ) {
+            ResultadoInicioPareamento::PareadoDireto { resumo, .. } => {
+                assert_eq!(resumo.nome, "SM A155M");
+            }
+            outro => panic!("esperava PareadoDireto, recebeu {outro:?}"),
+        }
+
+        // Reuso do mesmo segredo deve falhar.
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(convite_1.segredo().to_owned()),
+                "Outro".to_owned(),
+                t0 + Duration::from_secs(2),
+            ),
+            ResultadoInicioPareamento::Invalido
+        ));
+
+        // 2) Nome vazio cai no fallback "Celular USB" e tentativa por código não ativa USB.
+        let convite_2 = acesso.criar_convite_usb_em("  \n\t ", t0).unwrap();
+        assert_eq!(convite_2.nome_aparelho(), NOME_PADRAO_USB);
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Codigo("000000000000".to_owned()),
+                "Celular".to_owned(),
+                t0 + Duration::from_secs(3),
+            ),
+            ResultadoInicioPareamento::Invalido
+        ));
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(convite_2.segredo().to_owned()),
+                "Celular".to_owned(),
+                t0 + Duration::from_secs(4),
+            ),
+            ResultadoInicioPareamento::PareadoDireto { resumo, .. } if resumo.nome == NOME_PADRAO_USB
+        ));
+
+        // 3) Expira em 120s.
+        let convite_exp = acesso.criar_convite_usb_em("Pixel", t0).unwrap();
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(convite_exp.segredo().to_owned()),
+                "Celular".to_owned(),
+                t0 + VALIDADE_CONVITE,
+            ),
+            ResultadoInicioPareamento::Invalido
+        ));
+
+        // 4) Cinco erros de segredo invalidam o convite USB ativo.
+        let convite_erros = acesso.criar_convite_usb_em("Moto", t0).unwrap();
+        for i in 0..MAX_TENTATIVAS_ERRADAS_CONVITE {
+            assert!(matches!(
+                acesso.iniciar_pareamento(
+                    TentativaPareamento::Segredo("segredo-invalido".to_owned()),
+                    "Celular".to_owned(),
+                    t0 + Duration::from_millis(i as u64 + 1),
+                ),
+                ResultadoInicioPareamento::Invalido
+            ));
+        }
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(convite_erros.segredo().to_owned()),
+                "Celular".to_owned(),
+                t0 + Duration::from_millis(10),
+            ),
+            ResultadoInicioPareamento::Invalido
+        ));
+    }
+
+    #[test]
+    fn convites_qr_e_usb_sao_independentes_e_novo_usb_substitui_apenas_usb() {
+        let (_dir, acesso) = criar_acesso();
+        let t0 = Instant::now();
+
+        let (qr, _) = acesso.criar_convite_em(t0).unwrap();
+        let usb_1 = acesso.criar_convite_usb_em("Pixel 7", t0).unwrap();
+        let usb_2 = acesso
+            .criar_convite_usb_em("Pixel 8", t0 + Duration::from_secs(1))
+            .unwrap();
+
+        // Novo convite USB invalida apenas o USB anterior.
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(usb_1.segredo().to_owned()),
+                "Celular".to_owned(),
+                t0 + Duration::from_secs(2),
+            ),
+            ResultadoInicioPareamento::Invalido
+        ));
+
+        // O convite QR continua válido e exigindo confirmação.
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(qr.segredo().to_owned()),
+                "iPhone".to_owned(),
+                t0 + Duration::from_secs(2),
+            ),
+            ResultadoInicioPareamento::AguardandoConfirmacao { .. }
+        ));
+
+        // Mesmo com o QR reservado aguardando confirmação, o convite USB ativo continua válido.
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(usb_2.segredo().to_owned()),
+                "Qualquer".to_owned(),
+                t0 + Duration::from_secs(3),
+            ),
+            ResultadoInicioPareamento::PareadoDireto { resumo, .. } if resumo.nome == "Pixel 8"
+        ));
     }
 }

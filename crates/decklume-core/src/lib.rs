@@ -17,10 +17,10 @@ pub use aparelhos::{
 pub use config::{ConfigServidor, ENDERECO_PADRAO, ErroConfiguracao, PORTA_PADRAO};
 pub use limitador::{LIMITE_MENSAGENS_POR_SEGUNDO, LimitadorTaxa};
 pub use pareamento::{
-    ALFABETO_CROCKFORD, ConfigSeguranca, ControleAcesso, ConviteCriado, DecisaoPareamento,
-    ErroPareamento, LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO, MAX_TENTATIVAS_ERRADAS_CONVITE,
-    PRAZO_AUTENTICACAO, PRAZO_CONFIRMACAO_PAREAMENTO, ResultadoInicioPareamento,
-    TentativaPareamento, VALIDADE_CONVITE,
+    ALFABETO_CROCKFORD, ConfigSeguranca, ControleAcesso, ConviteCriado, ConviteUsbCriado,
+    DecisaoPareamento, ErroPareamento, LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO,
+    MAX_TENTATIVAS_ERRADAS_CONVITE, NOME_PADRAO_USB, PRAZO_AUTENTICACAO,
+    PRAZO_CONFIRMACAO_PAREAMENTO, ResultadoInicioPareamento, TentativaPareamento, VALIDADE_CONVITE,
 };
 pub use protocolo::{
     CodigoErroProtocolo, ErroProtocolo, EventoPainel, MensagemCliente, MensagemServidor,

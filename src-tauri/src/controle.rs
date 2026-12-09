@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use decklume_core::usb::{self, ExecutorAdb};
 use decklume_core::{
     ConfigServidor, ControleAcesso, ENDERECO_PADRAO, ErroPareamento, ErroServidor, EventoPainel,
     ResumoAparelho, caminho_arquivo_padrao, vincular_servidor,
@@ -158,15 +159,24 @@ impl Controle {
         Ok(())
     }
 
+    /// Conecta ao celular pelo cabo USB criando convite automático e abrindo `#p=<segredo>`.
+    pub async fn conectar_usb(&self, adb: &impl ExecutorAdb, serial: &str) -> Result<(), String> {
+        let porta = self.porta_local().await?;
+        usb::conectar(adb, serial, porta, &self.acesso)
+            .await
+            .map_err(|erro| erro.to_string())
+    }
+
     pub async fn desligar_wifi(&self) {
+        self.cancelar_convite();
         if let Some(servidor) = self.wifi.lock().await.take() {
             servidor.encerrar().await;
         }
     }
 
-    /// Gera um novo convite de pareamento usando o endereço do modo ativo (Wi-Fi ou USB).
+    /// Gera um novo convite de pareamento usando exclusivamente o endereço do Wi-Fi ativo.
     pub async fn criar_convite(&self) -> Result<ConviteResposta, String> {
-        let url_base = self.url_ativa().await?;
+        let url_base = self.url_wifi_ativa().await?;
         let (convite, pedido_cancelado) = self
             .acesso
             .criar_convite()
@@ -237,22 +247,14 @@ impl Controle {
             .map_err(|erro| format!("Não foi possível revogar o aparelho: {erro}"))
     }
 
-    async fn url_ativa(&self) -> Result<String, String> {
-        if let Some(servidor) = self
-            .wifi
+    async fn url_wifi_ativa(&self) -> Result<String, String> {
+        self.wifi
             .lock()
             .await
             .as_ref()
             .filter(|servidor| !servidor.tarefa.is_finished())
-        {
-            return Ok(servidor.url.clone());
-        }
-
-        match &*self.local.lock().await {
-            Ok(servidor) if !servidor.tarefa.is_finished() => Ok(servidor.url.clone()),
-            Ok(_) => Err("O servidor local parou. Reabra o Decklume.".into()),
-            Err(erro) => Err(erro.clone()),
-        }
+            .map(|servidor| servidor.url.clone())
+            .ok_or_else(|| "Ligue o Wi-Fi para parear pelo QR. Pelo cabo, use Conectar.".into())
     }
 }
 
@@ -373,17 +375,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn convite_usa_url_usb_ou_wifi_gera_svg_e_nao_vaza_em_debug() {
+    async fn convite_exige_wifi_gera_svg_e_nao_vaza_em_debug() {
         let (_dir, controle, _rx) = controle().await;
-        let convite_usb = controle.criar_convite().await.unwrap();
-        assert!(convite_usb.url.starts_with("http://127.0.0.1:"));
-        assert!(convite_usb.url.contains("/#p="));
-        assert!(convite_usb.qr_svg.contains("<svg"));
-        assert_eq!(convite_usb.validade_segundos, 120);
 
-        let dbg = format!("{convite_usb:?}");
-        assert!(!dbg.contains(&convite_usb.url));
-        assert!(!dbg.contains(&convite_usb.codigo));
+        let erro_sem_wifi = controle
+            .criar_convite()
+            .await
+            .expect_err("QR deve exigir Wi-Fi ligado");
+        assert!(erro_sem_wifi.contains("Ligue o Wi-Fi"));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -396,7 +395,52 @@ mod tests {
             let convite_wifi = controle.criar_convite().await.unwrap();
             assert!(convite_wifi.url.starts_with("http://127.0.0.2:"));
             assert!(convite_wifi.url.contains("/#p="));
+            assert!(convite_wifi.qr_svg.contains("<svg"));
+            assert_eq!(convite_wifi.validade_segundos, 120);
+
+            let dbg = format!("{convite_wifi:?}");
+            assert!(!dbg.contains(&convite_wifi.url));
+            assert!(!dbg.contains(&convite_wifi.codigo));
+
             controle.desligar_wifi().await;
         }
+    }
+
+    #[tokio::test]
+    async fn conectar_usb_funciona_sem_wifi_e_abre_url_com_segredo() {
+        use decklume_core::usb::ErroUsb;
+        use std::sync::Mutex as StdMutex;
+
+        struct AdbFalso {
+            chamadas: StdMutex<Vec<String>>,
+        }
+
+        impl ExecutorAdb for AdbFalso {
+            async fn executar(&self, args: &[&str]) -> Result<String, ErroUsb> {
+                self.chamadas.lock().unwrap().push(args.join(" "));
+                if args[0] == "devices" {
+                    return Ok("List of devices attached\nABC123 device model:Pixel_8\n".to_owned());
+                }
+                if args.contains(&"getprop") {
+                    return Ok("Pixel 8\n".to_owned());
+                }
+                Ok(String::new())
+            }
+        }
+
+        let (_dir, controle, _rx) = controle().await;
+        assert!(controle.estado().await.url_wifi.is_none());
+
+        let adb = AdbFalso {
+            chamadas: StdMutex::new(Vec::new()),
+        };
+        controle.conectar_usb(&adb, "ABC123").await.unwrap();
+
+        let chamadas = adb.chamadas.lock().unwrap();
+        assert!(chamadas.iter().any(|c| {
+            c.starts_with(
+                "-s ABC123 shell am start -a android.intent.action.VIEW -d http://localhost:47800/#p=",
+            )
+        }));
     }
 }

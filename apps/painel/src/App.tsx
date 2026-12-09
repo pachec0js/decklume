@@ -28,19 +28,37 @@ const ROTULOS_CONEXAO: Record<EstadoConexao, string> = {
   sem_conexao: 'Sem conexão',
 };
 
+function nomeValidoInicial(): string {
+  const sugerido = sugerirNomeAparelho()
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim();
+  return sugerido.length > 0 ? sugerido : 'Celular';
+}
+
 export function App() {
   const [credencialSessao, setCredencialSessao] =
     useState<CredencialAparelho | null>(() => carregarCredencial());
   const [pareadoNaTela, setPareadoNaTela] = useState(
     () => credencialSessao !== null,
   );
-  const [segredoFragmento, setSegredoFragmento] = useState<string | null>(() =>
-    extrairSegredoDoFragmento(window.location.hash),
-  );
-  const [nomeAparelho, setNomeAparelho] = useState(() => sugerirNomeAparelho());
+  const [nomeAparelho, setNomeAparelho] = useState(() => nomeValidoInicial());
   const [codigoDigitado, setCodigoDigitado] = useState('');
   const [pareamentoPendente, setPareamentoPendente] =
-    useState<PedidoPareamentoCliente | null>(null);
+    useState<PedidoPareamentoCliente | null>(() => {
+      if (credencialSessao !== null) {
+        return null;
+      }
+      const segredo = extrairSegredoDoFragmento(window.location.hash);
+      if (segredo === null) {
+        return null;
+      }
+      return {
+        id: 0,
+        modo: 'segredo',
+        valor: segredo,
+        nome: nomeValidoInicial(),
+      };
+    });
   const [erroPareamento, setErroPareamento] = useState<string | null>(null);
 
   const [emTelaCheia, setEmTelaCheia] = useState<boolean>(() =>
@@ -75,7 +93,6 @@ export function App() {
   const aoParear = useCallback((novaCredencial: CredencialAparelho) => {
     salvarCredencial(novaCredencial);
     setPareadoNaTela(true);
-    setSegredoFragmento(null);
     setErroPareamento(null);
   }, []);
 
@@ -194,19 +211,6 @@ export function App() {
     evento.preventDefault();
     const nomeLimpo = nomeAparelho.trim() || 'Celular';
 
-    if (segredoFragmento !== null) {
-      setErroPareamento(null);
-      const id = proximoPedidoIdRef.current;
-      proximoPedidoIdRef.current += 1;
-      setPareamentoPendente({
-        id,
-        modo: 'segredo',
-        valor: segredoFragmento,
-        nome: nomeLimpo,
-      });
-      return;
-    }
-
     const codigoLimpo = codigoDigitado.replace(/[\s-]/g, '').toUpperCase();
     if (codigoLimpo.length !== 12) {
       setErroPareamento('Digite os 12 caracteres do código mostrado no PC.');
@@ -261,15 +265,29 @@ export function App() {
 
       <section className="area-central">
         {!pareadoNaTela ? (
-          <form className="cartao-pareamento" onSubmit={aoEnviarPareamento}>
-            <h1 className="titulo-pareamento">Parear</h1>
-            {estadoPareamento === 'aguardando_confirmacao' ? (
+          pareamentoPendente !== null && pareamentoPendente.modo === 'segredo' ? (
+            <div className="cartao-pareamento">
+              <h1 className="titulo-pareamento">Parear</h1>
               <p className="retorno-positivo" role="status">
-                Confirme no PC
+                {estadoPareamento === 'aguardando_confirmacao'
+                  ? 'Confirme no PC'
+                  : 'Pareando...'}
               </p>
-            ) : (
-              <>
-                {segredoFragmento === null && (
+              {erroPareamento !== null && (
+                <p className="retorno-alerta" role="alert">
+                  {erroPareamento}
+                </p>
+              )}
+            </div>
+          ) : (
+            <form className="cartao-pareamento" onSubmit={aoEnviarPareamento}>
+              <h1 className="titulo-pareamento">Parear</h1>
+              {estadoPareamento === 'aguardando_confirmacao' ? (
+                <p className="retorno-positivo" role="status">
+                  Confirme no PC
+                </p>
+              ) : (
+                <>
                   <label className="campo">
                     <span>Código de pareamento</span>
                     <input
@@ -282,35 +300,35 @@ export function App() {
                       disabled={pareandoAtivo}
                     />
                   </label>
-                )}
 
-                <label className="campo">
-                  <span>Nome do aparelho</span>
-                  <input
-                    type="text"
-                    value={nomeAparelho}
-                    onChange={(e) => setNomeAparelho(e.target.value)}
-                    maxLength={40}
+                  <label className="campo">
+                    <span>Nome do aparelho</span>
+                    <input
+                      type="text"
+                      value={nomeAparelho}
+                      onChange={(e) => setNomeAparelho(e.target.value)}
+                      maxLength={40}
+                      disabled={pareandoAtivo}
+                    />
+                  </label>
+
+                  <button
+                    type="submit"
+                    className="botao-principal botao-parear"
                     disabled={pareandoAtivo}
-                  />
-                </label>
+                  >
+                    {pareandoAtivo ? 'Conectando...' : 'Parear'}
+                  </button>
+                </>
+              )}
 
-                <button
-                  type="submit"
-                  className="botao-principal botao-parear"
-                  disabled={pareandoAtivo}
-                >
-                  {pareandoAtivo ? 'Conectando...' : 'Parear'}
-                </button>
-              </>
-            )}
-
-            {erroPareamento !== null && (
-              <p className="retorno-alerta" role="alert">
-                {erroPareamento}
-              </p>
-            )}
-          </form>
+              {erroPareamento !== null && (
+                <p className="retorno-alerta" role="alert">
+                  {erroPareamento}
+                </p>
+              )}
+            </form>
+          )
         ) : (
           <button
             type="button"

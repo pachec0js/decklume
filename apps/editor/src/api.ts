@@ -59,4 +59,5 @@ export const api = {
     listen<{ pedidoId: string }>('pedido_pareamento_encerrado', (evento) =>
       tratar(evento.payload.pedidoId),
     ),
+  aoParearAparelho: (tratar: () => void) => listen('aparelho_pareado', () => tratar()),
 };

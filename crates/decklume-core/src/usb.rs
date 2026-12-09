@@ -9,6 +9,9 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio::process::Command;
 
+use crate::aparelhos::limpar_nome_aparelho;
+use crate::pareamento::{ControleAcesso, NOME_PADRAO_USB};
+
 /// Porta aberta no `localhost` do celular.
 pub const PORTA_NO_CELULAR: u16 = crate::PORTA_PADRAO;
 
@@ -117,11 +120,42 @@ async fn executar_programa(
 }
 
 fn resumir(texto: &str) -> String {
-    let limpo = texto.trim();
-    if limpo.is_empty() {
+    let sanitizado = mascarar_fragmento_pareamento(texto.trim());
+    if sanitizado.is_empty() {
         return "sem detalhes".into();
     }
-    limpo.chars().take(200).collect()
+    sanitizado.chars().take(200).collect()
+}
+
+fn mascarar_fragmento_pareamento(texto: &str) -> String {
+    let mut saida = String::with_capacity(texto.len());
+    let mut resto = texto;
+    while let Some(pos) = resto.find("#p=") {
+        saida.push_str(&resto[..pos]);
+        saida.push_str("#p=[oculto]");
+        let apos_prefixo = &resto[pos + 3..];
+        let fim = apos_prefixo
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(apos_prefixo.len());
+        resto = &apos_prefixo[fim..];
+    }
+    saida.push_str(resto);
+    saida
+}
+
+fn sanitizar_erro(erro: ErroUsb, segredo: &str) -> ErroUsb {
+    match erro {
+        ErroUsb::Falha(msg) => {
+            let sem_fragmento = mascarar_fragmento_pareamento(&msg);
+            let sem_segredo = if segredo.is_empty() {
+                sem_fragmento
+            } else {
+                sem_fragmento.replace(segredo, "[oculto]")
+            };
+            ErroUsb::Falha(sem_segredo)
+        }
+        outro => outro,
+    }
 }
 
 /// Interpreta a saída de `adb devices -l`.
@@ -168,26 +202,54 @@ async fn exigir_pronto(adb: &impl ExecutorAdb, serial: &str) -> Result<(), ErroU
     }
 }
 
-/// Leva a porta do PC ao `localhost` do celular e abre o painel no navegador dele.
-pub async fn conectar(adb: &impl ExecutorAdb, serial: &str, porta_pc: u16) -> Result<(), ErroUsb> {
+/// Lê `ro.product.model` do aparelho via `adb` e limpa pelos limites de nome; usa `"Celular USB"` se falhar.
+pub async fn ler_modelo(adb: &impl ExecutorAdb, serial: &str) -> String {
+    match adb
+        .executar(&["-s", serial, "shell", "getprop", "ro.product.model"])
+        .await
+    {
+        Ok(saida) => limpar_nome_aparelho(&saida).unwrap_or_else(|| NOME_PADRAO_USB.to_owned()),
+        Err(_) => NOME_PADRAO_USB.to_owned(),
+    }
+}
+
+/// Leva a porta do PC ao `localhost` do celular, cria um convite USB e abre o painel já com `#p=<segredo>`.
+pub async fn conectar(
+    adb: &impl ExecutorAdb,
+    serial: &str,
+    porta_pc: u16,
+    acesso: &ControleAcesso,
+) -> Result<(), ErroUsb> {
     exigir_pronto(adb, serial).await?;
+    let modelo = ler_modelo(adb, serial).await;
     let no_celular = format!("tcp:{PORTA_NO_CELULAR}");
     let no_pc = format!("tcp:{porta_pc}");
     adb.executar(&["-s", serial, "reverse", &no_celular, &no_pc])
         .await?;
-    let url = format!("http://localhost:{PORTA_NO_CELULAR}/");
-    adb.executar(&[
-        "-s",
-        serial,
-        "shell",
-        "am",
-        "start",
-        "-a",
-        "android.intent.action.VIEW",
-        "-d",
-        &url,
-    ])
-    .await?;
+    let convite = acesso
+        .criar_convite_usb(&modelo)
+        .map_err(|_| ErroUsb::Falha("não foi possível criar o convite de pareamento USB".into()))?;
+    let url = format!(
+        "http://localhost:{PORTA_NO_CELULAR}/#p={}",
+        convite.segredo()
+    );
+    if let Err(erro) = adb
+        .executar(&[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            &url,
+        ])
+        .await
+    {
+        acesso.cancelar_convite_usb();
+        return Err(sanitizar_erro(erro, convite.segredo()));
+    }
     Ok(())
 }
 
@@ -203,7 +265,10 @@ pub async fn desconectar(adb: &impl ExecutorAdb, serial: &str) -> Result<(), Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pareamento::{ResultadoInicioPareamento, TentativaPareamento};
     use std::sync::Mutex;
+    use std::time::Instant;
+    use tempfile::TempDir;
 
     const LISTA: &str = "* daemon started successfully\nList of devices attached\n\
         ABC123                 device usb:1-2 product:a15 model:SM_A155M device:a15 transport_id:1\n\
@@ -213,13 +278,47 @@ mod tests {
     #[derive(Default)]
     struct AdbFalso {
         chamadas: Mutex<Vec<String>>,
+        resposta_getprop: Option<Result<String, String>>,
+        erro_am_start: Option<String>,
+    }
+
+    impl AdbFalso {
+        fn com_modelo(modelo: &str) -> Self {
+            Self {
+                chamadas: Mutex::new(Vec::new()),
+                resposta_getprop: Some(Ok(modelo.to_owned())),
+                erro_am_start: None,
+            }
+        }
     }
 
     impl ExecutorAdb for AdbFalso {
         async fn executar(&self, args: &[&str]) -> Result<String, ErroUsb> {
-            self.chamadas.lock().unwrap().push(args.join(" "));
-            Ok(if args[0] == "devices" { LISTA } else { "" }.to_owned())
+            let linha = args.join(" ");
+            self.chamadas.lock().unwrap().push(linha);
+            if args[0] == "devices" {
+                return Ok(LISTA.to_owned());
+            }
+            if args.contains(&"getprop")
+                && let Some(resp) = &self.resposta_getprop
+            {
+                return resp.clone().map_err(ErroUsb::Falha);
+            }
+            if args.contains(&"start")
+                && let Some(erro) = &self.erro_am_start
+            {
+                let url = args.last().copied().unwrap_or_default();
+                return Err(ErroUsb::Falha(format!("{erro} {url}")));
+            }
+            Ok(String::new())
         }
+    }
+
+    fn acesso_teste() -> (TempDir, ControleAcesso) {
+        let dir = TempDir::new().expect("tempdir");
+        let acesso =
+            ControleAcesso::novo(dir.path().join("aparelhos.json")).expect("controle acesso");
+        (dir, acesso)
     }
 
     #[test]
@@ -235,30 +334,93 @@ mod tests {
 
     #[tokio::test]
     async fn conectar_e_desconectar_usam_argumentos_exatos() {
-        let adb = AdbFalso::default();
-        conectar(&adb, "ABC123", 50000).await.unwrap();
+        let (_dir, acesso) = acesso_teste();
+        let adb = AdbFalso::com_modelo("  SM-A155M \n");
+        conectar(&adb, "ABC123", 50000, &acesso).await.unwrap();
         desconectar(&adb, "ABC123").await.unwrap();
-        assert_eq!(
-            *adb.chamadas.lock().unwrap(),
-            [
-                "devices -l",
-                "-s ABC123 reverse tcp:47800 tcp:50000",
-                "-s ABC123 shell am start -a android.intent.action.VIEW -d http://localhost:47800/",
-                "devices -l",
-                "-s ABC123 reverse --remove tcp:47800",
-            ]
-        );
+
+        let chamadas = adb.chamadas.lock().unwrap().clone();
+        assert_eq!(chamadas.len(), 6);
+        assert_eq!(chamadas[0], "devices -l");
+        assert_eq!(chamadas[1], "-s ABC123 shell getprop ro.product.model");
+        assert_eq!(chamadas[2], "-s ABC123 reverse tcp:47800 tcp:50000");
+        assert!(chamadas[3].starts_with(
+            "-s ABC123 shell am start -a android.intent.action.VIEW -d http://localhost:47800/#p="
+        ));
+        assert_eq!(chamadas[4], "devices -l");
+        assert_eq!(chamadas[5], "-s ABC123 reverse --remove tcp:47800");
+
+        let segredo = chamadas[3]
+            .split("#p=")
+            .nth(1)
+            .expect("url deve conter #p=<segredo>");
+        assert!(segredo.len() >= 32);
+
+        // O segredo gerado abre um convite USB que pareia direto com o modelo lido no PC.
+        match acesso.iniciar_pareamento(
+            TentativaPareamento::Segredo(segredo.to_owned()),
+            "Nome enviado pelo celular".to_owned(),
+            Instant::now(),
+        ) {
+            ResultadoInicioPareamento::PareadoDireto { resumo, .. } => {
+                assert_eq!(resumo.nome, "SM-A155M");
+            }
+            outro => panic!("esperava PareadoDireto, recebeu {outro:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ler_modelo_usa_fallback_quando_getprop_falha_ou_vazio() {
+        let adb_falha = AdbFalso {
+            resposta_getprop: Some(Err("erro".into())),
+            ..Default::default()
+        };
+        assert_eq!(ler_modelo(&adb_falha, "ABC123").await, NOME_PADRAO_USB);
+
+        let adb_vazio = AdbFalso::com_modelo(" \n\t\x07 ");
+        assert_eq!(ler_modelo(&adb_vazio, "ABC123").await, NOME_PADRAO_USB);
+    }
+
+    #[tokio::test]
+    async fn erro_no_am_start_cancela_convite_usb_e_nao_vaza_segredo() {
+        let (_dir, acesso) = acesso_teste();
+        let adb = AdbFalso {
+            resposta_getprop: Some(Ok("Pixel 8".into())),
+            erro_am_start: Some("Error: Activity not started for".into()),
+            ..Default::default()
+        };
+
+        let erro = conectar(&adb, "ABC123", 47800, &acesso)
+            .await
+            .expect_err("deveria falhar no am start");
+        let msg = erro.to_string();
+        assert!(!msg.contains("#p=") || msg.contains("#p=[oculto]"));
+
+        let chamadas = adb.chamadas.lock().unwrap();
+        let segredo = chamadas[3].split("#p=").nth(1).unwrap();
+        assert!(!msg.contains(segredo));
+
+        // O convite USB criado deve ter sido cancelado após a falha do am start.
+        assert!(matches!(
+            acesso.iniciar_pareamento(
+                TentativaPareamento::Segredo(segredo.to_owned()),
+                "Celular".to_owned(),
+                Instant::now(),
+            ),
+            ResultadoInicioPareamento::Invalido
+        ));
     }
 
     #[tokio::test]
     async fn recusa_aparelho_desconhecido_ou_sem_autorizacao() {
+        let (_dir, acesso) = acesso_teste();
         for (serial, esperado) in [
             ("ABC123; reboot", ErroUsb::AparelhoDesconhecido),
             ("DEF456", ErroUsb::NaoAutorizado),
             ("GHI789", ErroUsb::Indisponivel),
         ] {
             let adb = AdbFalso::default();
-            assert_eq!(conectar(&adb, serial, 47800).await, Err(esperado));
+            assert_eq!(conectar(&adb, serial, 47800, &acesso).await, Err(esperado));
             assert_eq!(*adb.chamadas.lock().unwrap(), ["devices -l"]);
         }
     }

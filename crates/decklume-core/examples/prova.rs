@@ -77,6 +77,9 @@ async fn main() -> ExitCode {
                     println!("pedido de pareamento recebido: {nome}");
                 }
                 EventoPainel::PedidoPareamentoEncerrado { .. } => {}
+                EventoPainel::AparelhoPareado { nome, .. } => {
+                    println!("aparelho pareado via USB: {nome}");
+                }
             }
         }
     });

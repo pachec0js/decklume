@@ -20,6 +20,7 @@ vi.mock('./api', () => ({
     aoTocar: vi.fn(),
     aoPedirPareamento: vi.fn(),
     aoEncerrarPedidoPareamento: vi.fn(),
+    aoParearAparelho: vi.fn(),
   },
 }));
 
@@ -28,6 +29,7 @@ const ativo: Estado = { localAtivo: true, erroLocal: null, urlWifi: null };
 const cancelar = vi.fn();
 const cancelarPedido = vi.fn();
 const cancelarEncerramento = vi.fn();
+const cancelarPareado = vi.fn();
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -41,12 +43,13 @@ beforeEach(() => {
   falsa.aoTocar.mockResolvedValue(cancelar);
   falsa.aoPedirPareamento.mockResolvedValue(cancelarPedido);
   falsa.aoEncerrarPedidoPareamento.mockResolvedValue(cancelarEncerramento);
+  falsa.aoParearAparelho.mockResolvedValue(cancelarPareado);
   falsa.ligarWifi.mockResolvedValue(undefined);
   falsa.desligarWifi.mockResolvedValue(undefined);
   falsa.conectarUsb.mockResolvedValue(undefined);
   falsa.desconectarUsb.mockResolvedValue(undefined);
   falsa.criarConvite.mockResolvedValue({
-    url: 'http://127.0.0.1:47800/#p=segredo',
+    url: 'http://192.168.0.5:47800/#p=segredo',
     codigo: 'ABCD-EFGH-JKMN',
     qrSvg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
     validadeSegundos: 120,
@@ -125,7 +128,16 @@ it('mostra a porta ocupada e impede a conexão USB e pareamento', async () => {
   expect(botao('Gerar convite de pareamento').disabled).toBe(true);
 });
 
+it('mostra orientação e desabilita botão de QR quando Wi-Fi está desligado', async () => {
+  await abrir();
+  expect(
+    screen.getByText('Ligue o Wi-Fi para parear pelo QR. Pelo cabo, use Conectar.'),
+  ).toBeTruthy();
+  expect(botao('Gerar convite de pareamento').disabled).toBe(true);
+});
+
 it('gera convite com QR e contagem regressiva, confirma pedido com nome como texto e cancela', async () => {
+  falsa.estado.mockResolvedValue({ ...ativo, urlWifi: 'http://192.168.0.5:47800' });
   await abrir();
   fireEvent.click(botao('Gerar convite de pareamento'));
 
@@ -167,6 +179,55 @@ it('gera convite com QR e contagem regressiva, confirma pedido com nome como tex
   expect(falsa.cancelarConvite).toHaveBeenCalledOnce();
 });
 
+it('faz contagem regressiva determinística do convite e encerra após 120 s', async () => {
+  vi.useFakeTimers();
+  falsa.estado.mockResolvedValue({ ...ativo, urlWifi: 'http://192.168.0.5:47800' });
+
+  render(<App />);
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  await act(async () => {
+    fireEvent.click(botao('Gerar convite de pareamento'));
+    await Promise.resolve();
+  });
+
+  expect(screen.getByTestId('contagem-convite').textContent).toBe('Expira em 120 s');
+
+  act(() => {
+    vi.advanceTimersByTime(1000);
+  });
+  expect(screen.getByTestId('contagem-convite').textContent).toBe('Expira em 119 s');
+
+  act(() => {
+    vi.advanceTimersByTime(119 * 1000);
+  });
+  expect(screen.queryByTestId('contagem-convite')).toBeNull();
+  expect(botao('Gerar convite de pareamento')).toBeTruthy();
+});
+
+it('atualiza aparelhos pareados quando recebe evento aparelho_pareado do USB', async () => {
+  await abrir();
+  expect(screen.getByText('Nenhum aparelho pareado.')).toBeTruthy();
+
+  falsa.listarAparelhos.mockResolvedValue([
+    {
+      aparelhoId: 'ap-usb',
+      nome: 'SM A155M',
+      criadoEm: 1700000000,
+      ultimoUsoEm: 1700000000,
+    },
+  ]);
+
+  const notificarPareado = falsa.aoParearAparelho.mock.calls[0]![0];
+  act(() => {
+    notificarPareado();
+  });
+
+  await screen.findByText('SM A155M', { selector: 'section[aria-labelledby="titulo-pareados"] strong' });
+});
+
 it('lista aparelhos pareados e revoga somente após confirmação', async () => {
   falsa.listarAparelhos.mockResolvedValue([
     {
@@ -201,4 +262,5 @@ it('lista os toques mais recentes e cancela todas as escutas ao fechar', async (
   expect(cancelar).toHaveBeenCalledOnce();
   expect(cancelarPedido).toHaveBeenCalledOnce();
   expect(cancelarEncerramento).toHaveBeenCalledOnce();
+  expect(cancelarPareado).toHaveBeenCalledOnce();
 });

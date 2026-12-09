@@ -18,24 +18,24 @@ Gere o build antes do `cargo`: o app inclui as páginas prontas.
 
 ### Celular por cabo USB (Android — modo mais seguro)
 
-1. Instale o `adb` (Android Platform Tools) no PC.
+1. Instale o `adb` (Android Platform Tools) no PC (na versão portátil Windows ele já acompanha a pasta).
 2. No celular, ative a **Depuração USB** nas Opções do desenvolvedor e conecte o cabo.
 3. Autorize o PC na tela do celular, clique em **Procurar celulares** e depois em **Conectar**.
+4. O Decklume lê o modelo do aparelho pelo `adb`, cria um convite USB de uso único e abre o navegador já com `#p=...`, pareando automaticamente sem pedir código nem confirmação no PC. Se já estiver pareado, entra autenticado direto.
 
 ### Celular por Wi-Fi (Android e iPhone)
 
-1. Na janela do PC, escolha a rede e clique em **Ligar Wi-Fi**.
-2. Gere um convite de pareamento e leia o QR code ou abra o endereço mostrado no navegador do celular.
+1. Na janela do PC, escolha a rede e clique em **Ligar Wi-Fi** (o QR code fica disponível apenas com o Wi-Fi ligado).
+2. Clique em **Gerar convite de pareamento** e leia o QR code ou abra o endereço mostrado no navegador do celular.
 
 > **Risco residual do Wi-Fi em HTTP:** o servidor local de Wi-Fi usa HTTP sem criptografia (TLS). Durante o pareamento por Wi-Fi, a chave do aparelho trafega em texto pela rede e um atacante ativo na mesma rede poderia interceptar ou alterar a página. Use o Wi-Fi apenas em rede doméstica confiável; **o cabo USB é o modo mais seguro**.
 
 ### Pareamento e revogação de aparelhos
 
-1. Na janela do PC, clique em **Gerar convite de pareamento** para exibir o QR code (que leva o segredo no fragmento `#p=...`) e o código digitável de 12 caracteres (`XXXX-XXXX-XXXX`), válidos por 120 segundos.
-2. No celular, informe um nome para o aparelho e envie (ou digite o código na tela **Parear** se abriu sem QR code).
-3. Confirme o pedido na janela do PC clicando em **Permitir** (prazo de 60 segundos).
-4. Depois de pareado, o celular salva a credencial localmente e autentica toda sessão por desafio-resposta HMAC-SHA256, assinando cada toque com contador crescente.
-5. Para remover o acesso de um aparelho, clique em **Revogar** e confirme na lista **Aparelhos pareados** — conexões ativas daquele aparelho são fechadas imediatamente.
+1. **Pelo Wi-Fi:** com o Wi-Fi ligado, clique em **Gerar convite de pareamento** para exibir o QR code (que leva o segredo no fragmento `#p=...`) e o código digitável de 12 caracteres (`XXXX-XXXX-XXXX`), válidos por 120 segundos. Ao abrir pelo QR code, o painel envia o pedido automaticamente; se abriu sem QR, digite o código e o nome na tela **Parear**. Em seguida, confirme na janela do PC clicando em **Permitir** (prazo de 60 segundos).
+2. **Pelo cabo USB:** clique em **Conectar**; o convite USB é de uso único, usa o modelo lido pelo `adb` e pareia diretamente sem confirmação manual.
+3. Depois de pareado, o celular salva a credencial localmente e autentica toda sessão por desafio-resposta HMAC-SHA256, assinando cada toque com contador crescente.
+4. Para remover o acesso de um aparelho, clique em **Revogar** e confirme na lista **Aparelhos pareados** — conexões ativas daquele aparelho são fechadas imediatamente.
 
 ## Versão portátil para Windows
 

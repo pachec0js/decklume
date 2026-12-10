@@ -11,13 +11,20 @@ import {
   serializarParearComCodigo,
   serializarParearComSegredo,
   serializarPressionarAssinado,
+  type LayoutPainel,
 } from './protocolo';
 
 export type EstadoConexao = 'conectando' | 'conectado' | 'sem_conexao';
 export type EstadoPareamento = 'nenhum' | 'enviando' | 'aguardando_confirmacao';
-export type ResultadoToque = 'nenhum' | 'recebido' | 'nao_recebido';
+
+export interface RetornoBotao {
+  estado: 'ok' | 'erro';
+  texto: string;
+  seq: number;
+}
 
 export const ESPERAS_RECONEXAO_MS = [1000, 2000, 4000, 8000, 15000] as const;
+const DURACAO_RETORNO_BOTAO_MS = 1200;
 
 export interface PedidoPareamentoCliente {
   id: number;
@@ -37,9 +44,10 @@ export interface ParametrosConexao {
 export interface EstadoUsoConexao {
   estado: EstadoConexao;
   estadoPareamento: EstadoPareamento;
-  resultadoToque: ResultadoToque;
+  layout: LayoutPainel | null;
+  retornosBotoes: Record<string, RetornoBotao>;
   ultimoErroProtocolo: string | null;
-  enviarToque: (botaoId?: string) => boolean;
+  enviarToque: (botaoId: string) => boolean;
 }
 
 export function usarConexao({
@@ -55,12 +63,14 @@ export function usarConexao({
       : 'sem_conexao',
   );
   const [estadoPareamento, setEstadoPareamento] = useState<EstadoPareamento>('nenhum');
-  const [resultadoToque, setResultadoToque] = useState<ResultadoToque>('nenhum');
+  const [layout, setLayout] = useState<LayoutPainel | null>(null);
+  const [retornosBotoes, setRetornosBotoes] = useState<Record<string, RetornoBotao>>({});
   const [ultimoErroProtocolo, setUltimoErroProtocolo] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const seqAtualRef = useRef(0);
-  const seqPendenteRef = useRef<number | null>(null);
+  const mapaSeqBotaoRef = useRef<Map<number, string>>(new Map());
+  const timersRetornoRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const desafioAtualRef = useRef<string | null>(null);
   const chaveBytesRef = useRef<Uint8Array | null>(null);
   const contadorSessaoRef = useRef(0);
@@ -77,6 +87,45 @@ export function usarConexao({
   pareamentoRef.current = pareamentoPendente;
   credencialInicialRef.current = credencialInicial;
 
+  const limparRetornos = useCallback(() => {
+    for (const timer of timersRetornoRef.current.values()) {
+      clearTimeout(timer);
+    }
+    timersRetornoRef.current.clear();
+    mapaSeqBotaoRef.current.clear();
+    setRetornosBotoes({});
+  }, []);
+
+  const registrarRetornoBotao = useCallback(
+    (botaoId: string, retorno: RetornoBotao) => {
+      const anterior = timersRetornoRef.current.get(botaoId);
+      if (anterior !== undefined) {
+        clearTimeout(anterior);
+      }
+
+      setRetornosBotoes((atuais) => ({
+        ...atuais,
+        [botaoId]: retorno,
+      }));
+
+      const timer = setTimeout(() => {
+        timersRetornoRef.current.delete(botaoId);
+        setRetornosBotoes((atuais) => {
+          const atual = atuais[botaoId];
+          if (atual === undefined || atual.seq !== retorno.seq) {
+            return atuais;
+          }
+          const copia = { ...atuais };
+          delete copia[botaoId];
+          return copia;
+        });
+      }, DURACAO_RETORNO_BOTAO_MS);
+
+      timersRetornoRef.current.set(botaoId, timer);
+    },
+    [],
+  );
+
   const chaveSessao =
     credencialInicial !== null
       ? `cred:${credencialInicial.aparelhoId}:${credencialInicial.chave}`
@@ -91,6 +140,8 @@ export function usarConexao({
     if (credencialInicialAtual === null && pareamentoInicial === null) {
       setEstado('sem_conexao');
       setEstadoPareamento('nenhum');
+      setLayout(null);
+      limparRetornos();
       desafioAtualRef.current = null;
       chaveBytesRef.current = null;
       contadorSessaoRef.current = 0;
@@ -183,6 +234,8 @@ export function usarConexao({
               bloquearReconexao = true;
               credencialAtiva = null;
               chaveBytesRef.current = null;
+              setLayout(null);
+              limparRetornos();
               aoPerderAutorizacaoRef.current(
                 'Este aparelho não está mais autorizado. Pareie de novo',
               );
@@ -255,9 +308,35 @@ export function usarConexao({
           return;
         }
 
+        if (msg.tipo === 'layout') {
+          setLayout({
+            revisao: msg.revisao,
+            grade: msg.grade,
+            paginas: msg.paginas,
+          });
+          return;
+        }
+
         if (msg.tipo === 'resultado') {
-          if (msg.seq === seqPendenteRef.current) {
-            setResultadoToque(msg.ok ? 'recebido' : 'nao_recebido');
+          const botaoId = mapaSeqBotaoRef.current.get(msg.seq);
+          if (botaoId === undefined) {
+            return;
+          }
+          mapaSeqBotaoRef.current.delete(msg.seq);
+          if (msg.ok) {
+            registrarRetornoBotao(botaoId, {
+              estado: 'ok',
+              texto: 'OK',
+              seq: msg.seq,
+            });
+          } else {
+            const texto =
+              msg.erro === 'botao_desconhecido' ? 'Indisponível' : 'Erro';
+            registrarRetornoBotao(botaoId, {
+              estado: 'erro',
+              texto,
+              seq: msg.seq,
+            });
           }
           return;
         }
@@ -269,6 +348,8 @@ export function usarConexao({
             pareamentoAtivo = null;
             chaveBytesRef.current = null;
             setEstadoPareamento('nenhum');
+            setLayout(null);
+            limparRetornos();
             aoPerderAutorizacaoRef.current(
               'Este aparelho não está mais autorizado. Pareie de novo',
             );
@@ -355,8 +436,7 @@ export function usarConexao({
         }
 
         desafioAtualRef.current = null;
-        seqPendenteRef.current = null;
-        setResultadoToque('nenhum');
+        limparRetornos();
         setEstado('sem_conexao');
         agendarReconexao();
       };
@@ -373,6 +453,7 @@ export function usarConexao({
     return () => {
       cancelado = true;
       limparTimer();
+      limparRetornos();
       if (removerListenersAtual !== null) {
         removerListenersAtual();
         removerListenersAtual = null;
@@ -389,10 +470,10 @@ export function usarConexao({
       chaveBytesRef.current = null;
       contadorSessaoRef.current = 0;
     };
-  }, [chaveSessao]);
+  }, [chaveSessao, limparRetornos, registrarRetornoBotao]);
 
   const enviarToque = useCallback(
-    (botaoId = 'teste'): boolean => {
+    (botaoId: string): boolean => {
       const ws = socketRef.current;
       const desafio = desafioAtualRef.current;
       const chaveBytes = chaveBytesRef.current;
@@ -410,8 +491,7 @@ export function usarConexao({
       contadorSessaoRef.current += 1;
       const proximoSeq = seqAtualRef.current;
       const proximoContador = contadorSessaoRef.current;
-      seqPendenteRef.current = proximoSeq;
-      setResultadoToque('nenhum');
+      mapaSeqBotaoRef.current.set(proximoSeq, botaoId);
       setUltimoErroProtocolo(null);
 
       ws.send(
@@ -431,7 +511,8 @@ export function usarConexao({
   return {
     estado,
     estadoPareamento,
-    resultadoToque,
+    layout,
+    retornosBotoes,
     ultimoErroProtocolo,
     enviarToque,
   };

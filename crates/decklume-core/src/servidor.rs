@@ -19,15 +19,18 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tower_http::services::ServeDir;
 
+use crate::acoes::ExecutorAcoes;
 use crate::config::{ConfigServidor, ErroConfiguracao};
+use crate::layout::{GerenciadorLayout, LayoutPublico};
 use crate::limitador::LimitadorTaxa;
 use crate::pareamento::{
     ControleAcesso, DecisaoPareamento, RegistroSessaoAtiva, ResultadoInicioPareamento,
     TentativaPareamento,
 };
 use crate::protocolo::{
-    CodigoErroProtocolo, EventoPainel, MensagemCliente, MensagemServidor, TAMANHO_MAXIMO_MENSAGEM,
-    VERSAO_PROTOCOLO, interpretar_mensagem_texto, serializar_mensagem_servidor,
+    CodigoErroAcao, CodigoErroProtocolo, EventoPainel, MensagemCliente, MensagemServidor,
+    TAMANHO_MAXIMO_MENSAGEM, TAMANHO_MAXIMO_MENSAGEM_SERVIDOR, VERSAO_PROTOCOLO,
+    interpretar_mensagem_texto, serializar_mensagem_servidor,
 };
 use crate::sessao::{SessaoAutenticada, gerar_desafio};
 
@@ -71,6 +74,8 @@ struct EstadoServidor {
     csp: HeaderValue,
     emissor: mpsc::Sender<EventoPainel>,
     acesso: Arc<ControleAcesso>,
+    layout: Arc<GerenciadorLayout>,
+    executor: Arc<dyn ExecutorAcoes>,
     semaforo_ws: Arc<Semaphore>,
     encerramento: Arc<watch::Sender<bool>>,
 }
@@ -137,14 +142,25 @@ pub fn criar_router(
     config: ConfigServidor,
     emissor: mpsc::Sender<EventoPainel>,
     acesso: Arc<ControleAcesso>,
+    layout: Arc<GerenciadorLayout>,
+    executor: Arc<dyn ExecutorAcoes>,
 ) -> Router {
-    criar_router_com_encerramento(config, emissor, acesso, Arc::new(watch::Sender::new(false)))
+    criar_router_com_encerramento(
+        config,
+        emissor,
+        acesso,
+        layout,
+        executor,
+        Arc::new(watch::Sender::new(false)),
+    )
 }
 
 fn criar_router_com_encerramento(
     config: ConfigServidor,
     emissor: mpsc::Sender<EventoPainel>,
     acesso: Arc<ControleAcesso>,
+    layout: Arc<GerenciadorLayout>,
+    executor: Arc<dyn ExecutorAcoes>,
     encerramento: Arc<watch::Sender<bool>>,
 ) -> Router {
     let csp_texto = config.cabecalho_csp();
@@ -156,6 +172,8 @@ fn criar_router_com_encerramento(
         csp,
         emissor,
         acesso,
+        layout,
+        executor,
         semaforo_ws: Arc::new(Semaphore::new(LIMITE_CONEXOES_WS)),
         encerramento,
     };
@@ -179,6 +197,8 @@ pub async fn vincular_servidor(
     mut config: ConfigServidor,
     emissor: mpsc::Sender<EventoPainel>,
     acesso: Arc<ControleAcesso>,
+    layout: Arc<GerenciadorLayout>,
+    executor: Arc<dyn ExecutorAcoes>,
 ) -> Result<ServidorVinculado, ErroServidor> {
     config.validar()?;
 
@@ -194,8 +214,14 @@ pub async fn vincular_servidor(
     config.porta = endereco_local.port();
 
     let encerramento = Arc::new(watch::Sender::new(false));
-    let router =
-        criar_router_com_encerramento(config.clone(), emissor, acesso, encerramento.clone());
+    let router = criar_router_com_encerramento(
+        config.clone(),
+        emissor,
+        acesso,
+        layout,
+        executor,
+        encerramento.clone(),
+    );
 
     Ok(ServidorVinculado {
         listener,
@@ -322,6 +348,7 @@ enum EstadoSessaoWs {
         sessao: SessaoAutenticada,
         _registro: RegistroSessaoAtiva,
         revogacao_rx: oneshot::Receiver<()>,
+        layout_rx: watch::Receiver<LayoutPublico>,
     },
 }
 
@@ -355,9 +382,10 @@ async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
             EstadoSessaoWs::Autenticado {
                 sessao,
                 revogacao_rx,
+                layout_rx,
                 ..
             } => {
-                let resultado = tokio::select! {
+                let mensagem = tokio::select! {
                     biased;
                     _ = revogacao_rx => {
                         let _ = enviar_com_prazo(
@@ -369,10 +397,19 @@ async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
                         fechar_com_motivo(socket, 1008, "aparelho_revogado").await;
                         return;
                     }
+                    alteracao = layout_rx.changed() => {
+                        if alteracao.is_ok() {
+                            let novo = layout_rx.borrow_and_update().clone();
+                            if !enviar(socket, &MensagemServidor::from(novo)).await {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
                     msg = socket.recv() => msg,
                 };
 
-                let Some(mensagem) = ler_proximo_quadro(resultado) else {
+                let Some(mensagem) = ler_proximo_quadro(mensagem) else {
                     return;
                 };
 
@@ -519,13 +556,19 @@ async fn tratar_mensagem_nao_autenticada(
                 .autenticar_e_registrar(&aparelho_id, desafio, &prova)
             {
                 Some((sessao, registro, revogacao_rx)) => {
+                    let mut layout_rx = estado.layout.assinar();
                     if !enviar(socket, &MensagemServidor::Autenticado).await {
+                        return ResultadoPreAuth::Encerrar;
+                    }
+                    let inicial = layout_rx.borrow_and_update().clone();
+                    if !enviar(socket, &MensagemServidor::from(inicial)).await {
                         return ResultadoPreAuth::Encerrar;
                     }
                     ResultadoPreAuth::Autenticado(EstadoSessaoWs::Autenticado {
                         sessao,
                         _registro: registro,
                         revogacao_rx,
+                        layout_rx,
                     })
                 }
                 None => {
@@ -757,10 +800,7 @@ async fn tratar_mensagem_autenticada(
                     fechar_com_motivo(socket, 1008, "mensagem_rejeitada").await;
                     return AcaoMensagem::Encerrar;
                 }
-                MensagemServidor::Resultado {
-                    seq,
-                    ok: emitir_toque(estado, sessao.aparelho_id().to_owned(), botao_id, seq),
-                }
+                executar_pressionar(estado, sessao.aparelho_id(), botao_id, seq).await
             }
             Ok(MensagemCliente::Parear { .. }) => MensagemServidor::Erro {
                 codigo: CodigoErroProtocolo::PareamentoInvalido,
@@ -780,6 +820,14 @@ async fn tratar_mensagem_autenticada(
 
 async fn enviar(socket: &mut WebSocket, mensagem: &MensagemServidor) -> bool {
     let texto = serializar_mensagem_servidor(mensagem);
+    if texto.len() > TAMANHO_MAXIMO_MENSAGEM_SERVIDOR {
+        tracing::error!(
+            tamanho = texto.len(),
+            limite = TAMANHO_MAXIMO_MENSAGEM_SERVIDOR,
+            "mensagem do servidor excedeu limite permitido"
+        );
+        return false;
+    }
     socket.send(Message::Text(texto.into())).await.is_ok()
 }
 
@@ -799,6 +847,54 @@ async fn fechar_com_motivo(socket: &mut WebSocket, codigo: u16, motivo: &'static
         reason: motivo.into(),
     }));
     let _ = tokio::time::timeout(PRAZO_AVISO_FECHAMENTO, socket.send(aviso)).await;
+}
+
+async fn executar_pressionar(
+    estado: &EstadoServidor,
+    aparelho_id: &str,
+    botao_id: String,
+    seq: u32,
+) -> MensagemServidor {
+    let Some(botao) = estado.layout.buscar_botao(&botao_id) else {
+        tracing::info!(botao_id = %botao_id, "botão desconhecido acionado pelo painel");
+        return MensagemServidor::Resultado {
+            seq,
+            ok: false,
+            erro: Some(CodigoErroAcao::BotaoDesconhecido),
+        };
+    };
+
+    let tipo_acao = botao.acao.tipo_str();
+    tracing::info!(botao_id = %botao.id, tipo_acao, "executando ação do botão");
+    let _ = emitir_toque(estado, aparelho_id.to_owned(), botao_id, seq);
+
+    let executor = Arc::clone(&estado.executor);
+    let acao = botao.acao;
+    let resultado = tokio::task::spawn_blocking(move || executor.executar(&acao)).await;
+
+    match resultado {
+        Ok(Ok(())) => MensagemServidor::Resultado {
+            seq,
+            ok: true,
+            erro: None,
+        },
+        Ok(Err(erro)) => {
+            tracing::warn!(botao_id = %botao.id, tipo_acao, ?erro, "falha ao executar ação do botão");
+            MensagemServidor::Resultado {
+                seq,
+                ok: false,
+                erro: Some(CodigoErroAcao::AcaoFalhou),
+            }
+        }
+        Err(_) => {
+            tracing::warn!(botao_id = %botao.id, tipo_acao, "tarefa de execução da ação foi interrompida");
+            MensagemServidor::Resultado {
+                seq,
+                ok: false,
+                erro: Some(CodigoErroAcao::AcaoFalhou),
+            }
+        }
+    }
 }
 
 /// Entrega o toque ao aplicativo. Devolve `false` se o canal estiver cheio ou fechado.
@@ -835,6 +931,8 @@ mod tests {
     use tower::ServiceExt;
 
     fn criar_router_teste(ip: &str, dir: &TempDir) -> Router {
+        use crate::acoes::ExecutorFalso;
+
         let config = ConfigServidor::new(
             ip.parse::<IpAddr>().expect("IP de teste válido"),
             47800,
@@ -844,7 +942,10 @@ mod tests {
         let acesso = Arc::new(
             ControleAcesso::novo(dir.path().join("aparelhos.json")).expect("controle acesso"),
         );
-        criar_router(config, tx, acesso)
+        let layout =
+            Arc::new(GerenciadorLayout::carregar(dir.path().join("config.json")).expect("layout"));
+        let executor = Arc::new(ExecutorFalso::novo());
+        criar_router(config, tx, acesso, layout, executor)
     }
 
     fn verificar_cabecalhos_seguranca(headers: &HeaderMap, csp_esperado: &str) {
@@ -1010,14 +1111,19 @@ mod tests {
 
     #[tokio::test]
     async fn vincular_servidor_valida_endereco_antes_do_bind() {
+        use crate::acoes::ExecutorFalso;
+
         let dir = TempDir::new().expect("tempdir");
         let config = ConfigServidor::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, dir.path());
         let (tx, _rx) = mpsc::channel(4);
         let acesso = Arc::new(
             ControleAcesso::novo(dir.path().join("aparelhos.json")).expect("controle acesso"),
         );
+        let layout =
+            Arc::new(GerenciadorLayout::carregar(dir.path().join("config.json")).expect("layout"));
+        let executor = Arc::new(ExecutorFalso::novo());
 
-        let erro = match vincular_servidor(config, tx, acesso).await {
+        let erro = match vincular_servidor(config, tx, acesso, layout, executor).await {
             Ok(_) => panic!("deveria recusar 0.0.0.0 antes do bind"),
             Err(erro) => erro,
         };

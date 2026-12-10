@@ -139,6 +139,60 @@ describe('protocolo e criptografia do painel', () => {
       ok: true,
     });
     expect(
+      interpretarMensagemServidor({
+        tipo: 'resultado',
+        seq: 3,
+        ok: false,
+        erro: 'acao_falhou',
+      }),
+    ).toEqual({
+      tipo: 'resultado',
+      seq: 3,
+      ok: false,
+      erro: 'acao_falhou',
+    });
+    expect(
+      interpretarMensagemServidor({
+        tipo: 'layout',
+        revisao: 2,
+        grade: { linhas: 3, colunas: 5 },
+        paginas: [
+          {
+            id: 'principal',
+            nome: 'Principal',
+            botoes: [
+              {
+                id: 'btn-1',
+                linha: 0,
+                coluna: 2,
+                rotulo: 'Docs',
+                cor: '#0ea5e9',
+              },
+            ],
+          },
+        ],
+      }),
+    ).toEqual({
+      tipo: 'layout',
+      revisao: 2,
+      grade: { linhas: 3, colunas: 5 },
+      paginas: [
+        {
+          id: 'principal',
+          nome: 'Principal',
+          botoes: [
+            {
+              id: 'btn-1',
+              linha: 0,
+              coluna: 2,
+              rotulo: 'Docs',
+              cor: '#0ea5e9',
+            },
+          ],
+        },
+      ],
+    });
+    expect(
       interpretarMensagemServidor({ tipo: 'erro', codigo: 'nao_autorizado' }),
     ).toEqual({
       tipo: 'erro',
@@ -161,6 +215,38 @@ describe('protocolo e criptografia do painel', () => {
     ).toBeNull();
     expect(
       interpretarMensagemServidor({ tipo: 'resultado', seq: 1, ok: 'sim' }),
+    ).toBeNull();
+    expect(
+      interpretarMensagemServidor({
+        tipo: 'resultado',
+        seq: 1,
+        ok: false,
+        erro: 'codigo_invalido',
+      }),
+    ).toBeNull();
+    expect(
+      interpretarMensagemServidor({
+        tipo: 'layout',
+        revisao: 1,
+        grade: { linhas: 0, colunas: 5 },
+        paginas: [{ id: 'p1', nome: 'Principal', botoes: [] }],
+      }),
+    ).toBeNull();
+    expect(
+      interpretarMensagemServidor({
+        tipo: 'layout',
+        revisao: 1,
+        grade: { linhas: 2, colunas: 2 },
+        paginas: [
+          {
+            id: 'p1',
+            nome: 'Principal',
+            botoes: [
+              { id: 'b1', linha: 2, coluna: 0, rotulo: 'Fora', cor: '#0ea5e9' },
+            ],
+          },
+        ],
+      }),
     ).toBeNull();
     expect(
       interpretarMensagemServidor({ tipo: 'erro', codigo: 'outro' }),

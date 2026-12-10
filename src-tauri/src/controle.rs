@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use decklume_core::usb::{self, ExecutorAdb};
 use decklume_core::{
-    ConfigServidor, ControleAcesso, ENDERECO_PADRAO, ErroPareamento, ErroServidor, EventoPainel,
-    ResumoAparelho, caminho_arquivo_padrao, vincular_servidor,
+    ConfigLayout, ConfigServidor, ControleAcesso, ENDERECO_PADRAO, ErroLayout, ErroPareamento,
+    ErroServidor, EventoPainel, ExecutorAcoes, ExecutorSistema, GerenciadorLayout, ResumoAparelho,
+    caminho_arquivo_padrao, caminho_config_padrao, vincular_servidor,
 };
 use qrcode::QrCode;
 use qrcode::render::svg;
@@ -61,17 +62,27 @@ impl fmt::Debug for ConviteResposta {
     }
 }
 
+/// Erro estruturado devolvido à janela do PC ao validar ou gravar o layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErroComandoLayout {
+    pub campo: Option<String>,
+    pub mensagem: String,
+}
+
 pub struct Controle {
     painel_dir: PathBuf,
     porta: u16,
     emissor: mpsc::Sender<EventoPainel>,
     acesso: Arc<ControleAcesso>,
+    layout: Arc<GerenciadorLayout>,
+    executor: Arc<dyn ExecutorAcoes>,
     local: Mutex<Result<ServidorAtivo, String>>,
     wifi: Mutex<Option<ServidorAtivo>>,
 }
 
 impl Controle {
-    /// Sobe o servidor local carregando os aparelhos da pasta de configuração padrão.
+    /// Sobe o servidor local carregando aparelhos e configuração da pasta padrão.
     pub async fn iniciar(
         painel_dir: PathBuf,
         porta: u16,
@@ -84,22 +95,45 @@ impl Controle {
             Arc::new(ControleAcesso::novo(caminho_aparelhos).map_err(|erro| {
                 format!("Não foi possível carregar os aparelhos pareados: {erro}")
             })?);
-        Ok(Self::iniciar_com_acesso(painel_dir, porta, emissor, acesso).await)
+        let caminho_config = caminho_config_padrao().map_err(|erro| {
+            format!("Não foi possível localizar o arquivo de configuração: {erro}")
+        })?;
+        let layout = Arc::new(GerenciadorLayout::carregar(caminho_config).map_err(|erro| {
+            format!("Não foi possível carregar a configuração do painel: {erro}")
+        })?);
+        let executor: Arc<dyn ExecutorAcoes> = Arc::new(ExecutorSistema);
+        Ok(
+            Self::iniciar_com_dependencias(painel_dir, porta, emissor, acesso, layout, executor)
+                .await,
+        )
     }
 
-    /// Sobe o servidor local usando um `ControleAcesso` já inicializado.
-    pub async fn iniciar_com_acesso(
+    /// Sobe o servidor local usando dependências injetadas (útil em testes).
+    pub async fn iniciar_com_dependencias(
         painel_dir: PathBuf,
         porta: u16,
         emissor: mpsc::Sender<EventoPainel>,
         acesso: Arc<ControleAcesso>,
+        layout: Arc<GerenciadorLayout>,
+        executor: Arc<dyn ExecutorAcoes>,
     ) -> Self {
-        let local = subir(ENDERECO_PADRAO, porta, &painel_dir, &emissor, &acesso).await;
+        let local = subir(
+            ENDERECO_PADRAO,
+            porta,
+            &painel_dir,
+            &emissor,
+            &acesso,
+            &layout,
+            &executor,
+        )
+        .await;
         Self {
             painel_dir,
             porta,
             emissor,
             acesso,
+            layout,
+            executor,
             local: Mutex::new(local),
             wifi: Mutex::new(None),
         }
@@ -153,6 +187,8 @@ impl Controle {
                 &self.painel_dir,
                 &self.emissor,
                 &self.acesso,
+                &self.layout,
+                &self.executor,
             )
             .await?,
         );
@@ -247,6 +283,38 @@ impl Controle {
             .map_err(|erro| format!("Não foi possível revogar o aparelho: {erro}"))
     }
 
+    /// Retorna a configuração atual de grade, páginas e botões.
+    pub fn obter_layout(&self) -> ConfigLayout {
+        self.layout.obter()
+    }
+
+    /// Valida, grava atomicamente e difunde o novo layout aos celulares autenticados.
+    pub fn salvar_layout(&self, nova: ConfigLayout) -> Result<ConfigLayout, ErroComandoLayout> {
+        self.layout.salvar(nova).map_err(|erro| match erro {
+            ErroLayout::Validacao(validacao) => ErroComandoLayout {
+                campo: Some(validacao.campo),
+                mensagem: validacao.mensagem,
+            },
+            ErroLayout::Armazenamento(arm) => ErroComandoLayout {
+                campo: None,
+                mensagem: format!("Não foi possível salvar a configuração: {arm}"),
+            },
+        })
+    }
+
+    /// Executa diretamente no PC a ação do botão informado (sem passar pelo celular).
+    pub async fn testar_botao(&self, botao_id: &str) -> Result<(), String> {
+        let Some(botao) = self.layout.buscar_botao(botao_id) else {
+            return Err("Botão não encontrado na configuração salva.".into());
+        };
+        let executor = Arc::clone(&self.executor);
+        let acao = botao.acao;
+        let resultado = tokio::task::spawn_blocking(move || executor.executar(&acao))
+            .await
+            .map_err(|_| "Não foi possível executar o teste do botão.".to_owned())?;
+        resultado.map_err(|erro| erro.to_string())
+    }
+
     async fn url_wifi_ativa(&self) -> Result<String, String> {
         self.wifi
             .lock()
@@ -264,10 +332,18 @@ async fn subir(
     painel_dir: &std::path::Path,
     emissor: &mpsc::Sender<EventoPainel>,
     acesso: &Arc<ControleAcesso>,
+    layout: &Arc<GerenciadorLayout>,
+    executor: &Arc<dyn ExecutorAcoes>,
 ) -> Result<ServidorAtivo, String> {
     let config = ConfigServidor::new(endereco, porta, painel_dir);
-    let servidor = vincular_servidor(config, emissor.clone(), Arc::clone(acesso))
-        .await
+    let servidor = vincular_servidor(
+        config,
+        emissor.clone(),
+        Arc::clone(acesso),
+        Arc::clone(layout),
+        Arc::clone(executor),
+    )
+    .await
         .map_err(|erro| match &erro {
             ErroServidor::Bind { fonte, .. } if fonte.kind() == std::io::ErrorKind::AddrInUse => {
                 format!(
@@ -293,16 +369,38 @@ async fn subir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use decklume_core::{AcaoBotao, BotaoConfig, ExecutorFalso, Grade, PaginaConfig};
     use futures_util::StreamExt;
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-    async fn controle() -> (TempDir, Controle, mpsc::Receiver<EventoPainel>) {
+    async fn controle_com_executor() -> (
+        TempDir,
+        Controle,
+        mpsc::Receiver<EventoPainel>,
+        Arc<ExecutorFalso>,
+    ) {
         let dir = TempDir::new().unwrap();
         let (tx, rx) = mpsc::channel(4);
         let acesso = Arc::new(ControleAcesso::novo(dir.path().join("aparelhos.json")).unwrap());
-        let ctrl = Controle::iniciar_com_acesso(dir.path().to_path_buf(), 0, tx, acesso).await;
+        let layout = Arc::new(GerenciadorLayout::carregar(dir.path().join("config.json")).unwrap());
+        let executor = Arc::new(ExecutorFalso::novo());
+        let executor_dyn: Arc<dyn ExecutorAcoes> = executor.clone();
+        let ctrl = Controle::iniciar_com_dependencias(
+            dir.path().to_path_buf(),
+            0,
+            tx,
+            acesso,
+            layout,
+            executor_dyn,
+        )
+        .await;
+        (dir, ctrl, rx, executor)
+    }
+
+    async fn controle() -> (TempDir, Controle, mpsc::Receiver<EventoPainel>) {
+        let (dir, ctrl, rx, _exec) = controle_com_executor().await;
         (dir, ctrl, rx)
     }
 
@@ -366,8 +464,17 @@ mod tests {
         let porta = ocupada.local_addr().unwrap().port();
         let (tx, _rx) = mpsc::channel(1);
         let acesso = Arc::new(ControleAcesso::novo(dir.path().join("aparelhos.json")).unwrap());
-        let controle =
-            Controle::iniciar_com_acesso(dir.path().to_path_buf(), porta, tx, acesso).await;
+        let layout = Arc::new(GerenciadorLayout::carregar(dir.path().join("config.json")).unwrap());
+        let executor: Arc<dyn ExecutorAcoes> = Arc::new(ExecutorFalso::novo());
+        let controle = Controle::iniciar_com_dependencias(
+            dir.path().to_path_buf(),
+            porta,
+            tx,
+            acesso,
+            layout,
+            executor,
+        )
+        .await;
         let estado = controle.estado().await;
         assert!(!estado.local_ativo);
         assert!(estado.erro_local.unwrap().contains("já está em uso"));
@@ -442,5 +549,62 @@ mod tests {
                 "-s ABC123 shell am start -a android.intent.action.VIEW -d http://localhost:47800/#p=",
             )
         }));
+    }
+
+    #[tokio::test]
+    async fn comandos_de_layout_validam_persistem_e_testam_botao_no_pc() {
+        let (dir, controle, _rx, executor) = controle_com_executor().await;
+        let inicial = controle.obter_layout();
+        assert_eq!(inicial, ConfigLayout::padrao());
+
+        // Salvar inválido retorna erro com o campo e não grava arquivo.
+        let mut invalido = inicial.clone();
+        invalido.paginas[0].botoes.push(BotaoConfig {
+            id: String::new(),
+            linha: 0,
+            coluna: 0,
+            rotulo: "Site ruim".to_owned(),
+            cor: "#0ea5e9".to_owned(),
+            acao: AcaoBotao::Site {
+                url: "javascript:alert(1)".to_owned(),
+            },
+        });
+        let erro = controle.salvar_layout(invalido).unwrap_err();
+        assert_eq!(erro.campo.as_deref(), Some("url"));
+        assert!(!dir.path().join("config.json").exists());
+
+        // Salvar válido gera ID e permite testar_botao no PC.
+        let novo = ConfigLayout {
+            grade: Grade {
+                linhas: 2,
+                colunas: 3,
+            },
+            paginas: vec![PaginaConfig {
+                id: String::new(),
+                nome: "Geral".to_owned(),
+                botoes: vec![BotaoConfig {
+                    id: String::new(),
+                    linha: 1,
+                    coluna: 2,
+                    rotulo: "Docs".to_owned(),
+                    cor: "#22c55e".to_owned(),
+                    acao: AcaoBotao::Site {
+                        url: "https://example.com".to_owned(),
+                    },
+                }],
+            }],
+        };
+        let salvo = controle.salvar_layout(novo).unwrap();
+        let botao_id = salvo.paginas[0].botoes[0].id.clone();
+        assert!(!botao_id.is_empty());
+
+        controle.testar_botao(&botao_id).await.unwrap();
+        assert_eq!(
+            executor.chamadas(),
+            vec![AcaoBotao::Site {
+                url: "https://example.com".to_owned()
+            }]
+        );
+        assert!(controle.testar_botao("inexistente").await.is_err());
     }
 }

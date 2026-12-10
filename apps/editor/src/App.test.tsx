@@ -17,6 +17,9 @@ vi.mock('./api', () => ({
     responderPareamento: vi.fn(),
     listarAparelhos: vi.fn(),
     revogarAparelho: vi.fn(),
+    obterLayout: vi.fn(),
+    salvarLayout: vi.fn(),
+    testarBotao: vi.fn(),
     aoTocar: vi.fn(),
     aoPedirPareamento: vi.fn(),
     aoEncerrarPedidoPareamento: vi.fn(),
@@ -57,6 +60,12 @@ beforeEach(() => {
   falsa.cancelarConvite.mockResolvedValue(undefined);
   falsa.responderPareamento.mockResolvedValue(null);
   falsa.revogarAparelho.mockResolvedValue(undefined);
+  falsa.obterLayout.mockResolvedValue({
+    grade: { linhas: 3, colunas: 5 },
+    paginas: [{ id: 'principal', nome: 'Principal', botoes: [] }],
+  });
+  falsa.salvarLayout.mockImplementation(async (layout) => layout);
+  falsa.testarBotao.mockResolvedValue(undefined);
 });
 
 afterEach(() => {

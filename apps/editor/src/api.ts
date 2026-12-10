@@ -37,6 +37,41 @@ export interface PedidoPareamento {
   nome: string;
 }
 
+export interface Grade {
+  linhas: number;
+  colunas: number;
+}
+
+export type AcaoBotao =
+  | { tipo: 'programa'; caminho: string; argumentos: string[] }
+  | { tipo: 'site'; url: string }
+  | { tipo: 'pasta'; caminho: string };
+
+export interface BotaoConfig {
+  id: string;
+  linha: number;
+  coluna: number;
+  rotulo: string;
+  cor: string;
+  acao: AcaoBotao;
+}
+
+export interface PaginaConfig {
+  id: string;
+  nome: string;
+  botoes: BotaoConfig[];
+}
+
+export interface ConfigLayout {
+  grade: Grade;
+  paginas: PaginaConfig[];
+}
+
+export interface ErroComandoLayout {
+  campo: string | null;
+  mensagem: string;
+}
+
 export const api = {
   estado: () => invoke<Estado>('estado'),
   listarRedes: () => invoke<Rede[]>('listar_redes'),
@@ -51,6 +86,9 @@ export const api = {
     invoke<AparelhoPareado | null>('responder_pareamento', { pedidoId, aceitar }),
   listarAparelhos: () => invoke<AparelhoPareado[]>('listar_aparelhos'),
   revogarAparelho: (aparelhoId: string) => invoke<void>('revogar_aparelho', { aparelhoId }),
+  obterLayout: () => invoke<ConfigLayout>('obter_layout'),
+  salvarLayout: (layout: ConfigLayout) => invoke<ConfigLayout>('salvar_layout', { layout }),
+  testarBotao: (botaoId: string) => invoke<void>('testar_botao', { botaoId }),
   aoTocar: (tratar: (botaoId: string) => void) =>
     listen<{ botaoId: string }>('toque', (evento) => tratar(evento.payload.botaoId)),
   aoPedirPareamento: (tratar: (pedido: PedidoPareamento) => void) =>

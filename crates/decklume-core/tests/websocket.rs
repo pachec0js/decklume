@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use decklume_core::{
-    ChaveAparelho, CodigoErroProtocolo, ConfigSeguranca, ConfigServidor, ControleAcesso,
-    EventoPainel, LIMITE_CONEXOES_WS, LIMITE_MENSAGENS_POR_SEGUNDO,
-    LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO, MensagemServidor, TAMANHO_MAXIMO_MENSAGEM,
-    VERSAO_PROTOCOLO, calcular_mac_pressionar, calcular_prova_autenticacao, vincular_servidor,
+    AcaoBotao, BotaoConfig, ChaveAparelho, CodigoErroAcao, CodigoErroProtocolo, ConfigLayout,
+    ConfigSeguranca, ConfigServidor, ControleAcesso, ErroAcao, EventoPainel, ExecutorFalso,
+    GerenciadorLayout, Grade, LIMITE_CONEXOES_WS, LIMITE_MENSAGENS_POR_SEGUNDO,
+    LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO, LayoutPublico, MensagemServidor, PaginaConfig,
+    TAMANHO_MAXIMO_MENSAGEM, VERSAO_PROTOCOLO, calcular_mac_pressionar,
+    calcular_prova_autenticacao, vincular_servidor,
 };
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
@@ -26,9 +28,46 @@ struct ServidorTeste {
     porta: u16,
     eventos: mpsc::Receiver<EventoPainel>,
     acesso: Arc<ControleAcesso>,
+    layout: Arc<GerenciadorLayout>,
+    executor: Arc<ExecutorFalso>,
     parar: Option<oneshot::Sender<()>>,
     tarefa: JoinHandle<()>,
     _dir: TempDir,
+}
+
+fn layout_teste_padrao() -> ConfigLayout {
+    ConfigLayout {
+        grade: Grade {
+            linhas: 3,
+            colunas: 5,
+        },
+        paginas: vec![PaginaConfig {
+            id: "principal".to_owned(),
+            nome: "Principal".to_owned(),
+            botoes: vec![
+                BotaoConfig {
+                    id: "teste".to_owned(),
+                    linha: 0,
+                    coluna: 0,
+                    rotulo: "Teste".to_owned(),
+                    cor: "#0ea5e9".to_owned(),
+                    acao: AcaoBotao::Site {
+                        url: "https://example.com/teste".to_owned(),
+                    },
+                },
+                BotaoConfig {
+                    id: "ok".to_owned(),
+                    linha: 0,
+                    coluna: 1,
+                    rotulo: "OK".to_owned(),
+                    cor: "#22c55e".to_owned(),
+                    acao: AcaoBotao::Site {
+                        url: "https://example.com/ok".to_owned(),
+                    },
+                },
+            ],
+        }],
+    }
 }
 
 impl ServidorTeste {
@@ -52,9 +91,22 @@ impl ServidorTeste {
             ControleAcesso::com_config(dir.path().join("aparelhos.json"), seguranca)
                 .expect("criar controle de acesso"),
         );
-        let servidor = vincular_servidor(config, tx, Arc::clone(&acesso))
-            .await
-            .expect("vincular servidor em 127.0.0.1:0");
+        let layout = Arc::new(
+            GerenciadorLayout::carregar(dir.path().join("config.json")).expect("criar layout"),
+        );
+        layout
+            .salvar(layout_teste_padrao())
+            .expect("salvar layout inicial de teste");
+        let executor = Arc::new(ExecutorFalso::novo());
+        let servidor = vincular_servidor(
+            config,
+            tx,
+            Arc::clone(&acesso),
+            Arc::clone(&layout),
+            executor.clone(),
+        )
+        .await
+        .expect("vincular servidor em 127.0.0.1:0");
         let porta = servidor.endereco_local().port();
         let (parar_tx, parar_rx) = oneshot::channel();
 
@@ -70,6 +122,8 @@ impl ServidorTeste {
             porta,
             eventos: rx,
             acesso,
+            layout,
+            executor,
             parar: Some(parar_tx),
             tarefa,
             _dir: dir,
@@ -98,17 +152,20 @@ async fn conectar_ws_com_origin(porta: u16, origin: &str) -> Result<ClienteWs, W
     Ok(ws)
 }
 
-async fn ler_mensagem_servidor(ws: &mut ClienteWs) -> MensagemServidor {
+async fn ler_texto_servidor(ws: &mut ClienteWs) -> String {
     while let Some(item) = ws.next().await {
         match item.expect("mensagem WS válida do servidor") {
-            Message::Text(texto) => {
-                return serde_json::from_str(texto.as_str()).expect("JSON válido do servidor");
-            }
+            Message::Text(texto) => return texto.to_string(),
             Message::Ping(_) | Message::Pong(_) => continue,
             outro => panic!("quadro inesperado do servidor: {outro:?}"),
         }
     }
     panic!("conexão fechada antes da mensagem esperada");
+}
+
+async fn ler_mensagem_servidor(ws: &mut ClienteWs) -> MensagemServidor {
+    let texto = ler_texto_servidor(ws).await;
+    serde_json::from_str(&texto).expect("JSON válido do servidor")
 }
 
 async fn ler_ola(ws: &mut ClienteWs) -> String {
@@ -186,7 +243,7 @@ async fn autenticar_em_ws(
     desafio: &str,
     aparelho_id: &str,
     chave: &ChaveAparelho,
-) {
+) -> LayoutPublico {
     let prova = calcular_prova_autenticacao(chave, desafio);
     let msg = serde_json::json!({
         "tipo": "autenticar",
@@ -201,6 +258,24 @@ async fn autenticar_em_ws(
         ler_mensagem_servidor(ws).await,
         MensagemServidor::Autenticado
     ));
+
+    let texto_layout = ler_texto_servidor(ws).await;
+    assert!(
+        !texto_layout.contains("acao"),
+        "layout enviado ao celular não pode conter campo acao"
+    );
+    match serde_json::from_str::<MensagemServidor>(&texto_layout).expect("layout válido") {
+        MensagemServidor::Layout {
+            revisao,
+            grade,
+            paginas,
+        } => LayoutPublico {
+            revisao,
+            grade,
+            paginas,
+        },
+        outro => panic!("esperava layout logo após autenticado, recebeu {outro:?}"),
+    }
 }
 
 async fn conectar_e_autenticar(
@@ -247,7 +322,11 @@ async fn recebe_ola_com_desafio_unico_pareia_autentica_e_processa_toque() {
 
     assert_eq!(
         ler_mensagem_servidor(&mut ws1).await,
-        MensagemServidor::Resultado { seq: 1, ok: true }
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
     );
 
     let evento = tokio::time::timeout(Duration::from_secs(1), srv.eventos.recv())
@@ -740,7 +819,11 @@ async fn contador_zero_repetido_menor_e_mac_errado_rejeitam_e_fecham() {
         .unwrap();
     assert_eq!(
         ler_mensagem_servidor(&mut ws_rep).await,
-        MensagemServidor::Resultado { seq: 1, ok: true }
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
     );
     let _ = srv.eventos.recv().await.unwrap();
 
@@ -770,7 +853,11 @@ async fn contador_zero_repetido_menor_e_mac_errado_rejeitam_e_fecham() {
         .unwrap();
     assert_eq!(
         ler_mensagem_servidor(&mut ws_men).await,
-        MensagemServidor::Resultado { seq: 1, ok: true }
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
     );
     let _ = srv.eventos.recv().await.unwrap();
 
@@ -900,7 +987,11 @@ async fn mensagem_invalida_e_binario_apos_autenticar_respondem_erro_e_mantem_con
     .expect("enviar toque válido após erros");
     assert_eq!(
         ler_mensagem_servidor(&mut ws).await,
-        MensagemServidor::Resultado { seq: 2, ok: true }
+        MensagemServidor::Resultado {
+            seq: 2,
+            ok: true,
+            erro: None,
+        }
     );
     assert_eq!(
         srv.eventos.recv().await,
@@ -955,7 +1046,11 @@ async fn limite_de_taxa_encerra_na_21a_mensagem() {
             .expect("enviar dentro do limite");
         assert_eq!(
             ler_mensagem_servidor(&mut ws2).await,
-            MensagemServidor::Resultado { seq, ok: true }
+            MensagemServidor::Resultado {
+                seq,
+                ok: true,
+                erro: None,
+            }
         );
     }
 
@@ -1020,9 +1115,9 @@ async fn limite_de_oito_conexoes_retorna_503_e_libera_vaga_ao_desconectar() {
 }
 
 #[tokio::test]
-async fn canal_de_eventos_cheio_responde_resultado_ok_false() {
+async fn canal_de_eventos_cheio_ou_fechado_nao_impede_execucao_da_acao() {
     let mut srv = ServidorTeste::iniciar_com_capacidade(1).await;
-    let (mut ws, aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+    let (mut ws, _aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
 
     ws.send(Message::text(montar_pressionar(
         &chave, &desafio, "teste", 1, 1,
@@ -1031,7 +1126,11 @@ async fn canal_de_eventos_cheio_responde_resultado_ok_false() {
     .expect("enviar 1º toque para encher o canal");
     assert_eq!(
         ler_mensagem_servidor(&mut ws).await,
-        MensagemServidor::Resultado { seq: 1, ok: true }
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
     );
 
     ws.send(Message::text(montar_pressionar(
@@ -1041,56 +1140,28 @@ async fn canal_de_eventos_cheio_responde_resultado_ok_false() {
     .expect("enviar 2º toque com canal cheio");
     assert_eq!(
         ler_mensagem_servidor(&mut ws).await,
-        MensagemServidor::Resultado { seq: 2, ok: false }
+        MensagemServidor::Resultado {
+            seq: 2,
+            ok: true,
+            erro: None,
+        }
     );
 
-    assert_eq!(
-        srv.eventos.recv().await,
-        Some(EventoPainel::Toque {
-            aparelho_id: aparelho_id.clone(),
-            botao_id: "teste".to_owned(),
-            seq: 1,
-        })
-    );
-
+    srv.eventos.close();
     ws.send(Message::text(montar_pressionar(
         &chave, &desafio, "teste", 3, 3,
     )))
     .await
-    .expect("enviar 3º toque após drenar canal");
+    .expect("enviar 3º toque com canal fechado");
     assert_eq!(
         ler_mensagem_servidor(&mut ws).await,
-        MensagemServidor::Resultado { seq: 3, ok: true }
-    );
-    assert_eq!(
-        srv.eventos.recv().await,
-        Some(EventoPainel::Toque {
-            aparelho_id,
-            botao_id: "teste".to_owned(),
+        MensagemServidor::Resultado {
             seq: 3,
-        })
+            ok: true,
+            erro: None,
+        }
     );
-
-    let _ = ws.close(None).await;
-    srv.encerrar().await;
-}
-
-#[tokio::test]
-async fn canal_de_eventos_fechado_responde_resultado_ok_false() {
-    let mut srv = ServidorTeste::iniciar().await;
-    let (mut ws, _id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
-
-    srv.eventos.close();
-
-    ws.send(Message::text(montar_pressionar(
-        &chave, &desafio, "teste", 1, 1,
-    )))
-    .await
-    .expect("enviar toque com canal fechado");
-    assert_eq!(
-        ler_mensagem_servidor(&mut ws).await,
-        MensagemServidor::Resultado { seq: 1, ok: false }
-    );
+    assert_eq!(srv.executor.chamadas().len(), 3);
 
     let _ = ws.close(None).await;
     srv.encerrar().await;
@@ -1204,7 +1275,11 @@ async fn convite_usb_pareia_direto_sem_confirmacao_com_nome_do_pc_e_uso_unico() 
     .expect("enviar toque após pareamento USB");
     assert_eq!(
         ler_mensagem_servidor(&mut ws).await,
-        MensagemServidor::Resultado { seq: 1, ok: true }
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
     );
 
     // Reuso do mesmo segredo USB em outra conexão deve ser recusado.
@@ -1321,4 +1396,193 @@ async fn convite_usb_recusa_codigo_expira_e_nao_invalida_convite_qr_ativo() {
     let _ = ws_qr.close(None).await;
     srv.encerrar().await;
     srv_longo.encerrar().await;
+}
+
+#[tokio::test]
+async fn layout_enviado_apos_autenticar_e_apos_salvar_sem_acao_para_todos_autenticados() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws1, aparelho_id, chave, _d1) = conectar_e_autenticar(&mut srv).await;
+
+    let mut ws2 = conectar_ws(srv.porta).await.expect("conectar ws2");
+    let d2 = ler_ola(&mut ws2).await;
+    let inicial_ws2 = autenticar_em_ws(&mut ws2, &d2, &aparelho_id, &chave).await;
+    assert_eq!(inicial_ws2.revisao, 2);
+    assert_eq!(inicial_ws2.paginas[0].botoes.len(), 2);
+
+    let caminho_secreto = if cfg!(windows) {
+        r"C:\Segredos\app.exe".to_owned()
+    } else {
+        "/opt/segredos/app-interno".to_owned()
+    };
+
+    let novo_layout = ConfigLayout {
+        grade: Grade {
+            linhas: 2,
+            colunas: 4,
+        },
+        paginas: vec![PaginaConfig {
+            id: "pag1".to_owned(),
+            nome: "Atalhos".to_owned(),
+            botoes: vec![BotaoConfig {
+                id: "btn_prog".to_owned(),
+                linha: 1,
+                coluna: 2,
+                rotulo: "Editor".to_owned(),
+                cor: "#10b981".to_owned(),
+                acao: AcaoBotao::Programa {
+                    caminho: caminho_secreto.clone(),
+                    argumentos: vec!["--flag-secreta".to_owned()],
+                },
+            }],
+        }],
+    };
+    srv.layout.salvar(novo_layout).expect("salvar novo layout");
+
+    for ws in [&mut ws1, &mut ws2] {
+        let texto = ler_texto_servidor(ws).await;
+        assert!(!texto.contains("acao"));
+        assert!(!texto.contains(&caminho_secreto));
+        assert!(!texto.contains("--flag-secreta"));
+
+        let msg: MensagemServidor = serde_json::from_str(&texto).unwrap();
+        match msg {
+            MensagemServidor::Layout {
+                revisao,
+                grade,
+                paginas,
+            } => {
+                assert_eq!(revisao, 3);
+                assert_eq!(
+                    grade,
+                    Grade {
+                        linhas: 2,
+                        colunas: 4
+                    }
+                );
+                assert_eq!(paginas.len(), 1);
+                assert_eq!(paginas[0].botoes[0].id, "btn_prog");
+                assert_eq!(paginas[0].botoes[0].rotulo, "Editor");
+            }
+            outro => panic!("esperava Layout após salvar, recebeu {outro:?}"),
+        }
+    }
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn pressionar_executa_com_argumentos_separados_trata_desconhecido_e_falha_sem_vazar_caminho()
+{
+    let mut srv = ServidorTeste::iniciar().await;
+
+    let caminho_secreto = if cfg!(windows) {
+        r"C:\Apps\ferramenta.exe".to_owned()
+    } else {
+        "/opt/ferramenta/binario-privado".to_owned()
+    };
+
+    srv.layout
+        .salvar(ConfigLayout {
+            grade: Grade::default(),
+            paginas: vec![PaginaConfig {
+                id: "p1".to_owned(),
+                nome: "Principal".to_owned(),
+                botoes: vec![BotaoConfig {
+                    id: "prog_1".to_owned(),
+                    linha: 0,
+                    coluna: 0,
+                    rotulo: "Abrir".to_owned(),
+                    cor: "#0ea5e9".to_owned(),
+                    acao: AcaoBotao::Programa {
+                        caminho: caminho_secreto.clone(),
+                        argumentos: vec!["--usuario".to_owned(), "fabio pacheco".to_owned()],
+                    },
+                }],
+            }],
+        })
+        .unwrap();
+
+    let (mut ws, _id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    // 1) Botão existente chama executor falso com argumentos separados.
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "prog_1", 1, 1,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
+    );
+    assert_eq!(
+        srv.executor.chamadas(),
+        vec![AcaoBotao::Programa {
+            caminho: caminho_secreto.clone(),
+            argumentos: vec!["--usuario".to_owned(), "fabio pacheco".to_owned()],
+        }]
+    );
+
+    // 2) Botão desconhecido não chama executor e responde botao_desconhecido.
+    ws.send(Message::text(montar_pressionar(
+        &chave,
+        &desafio,
+        "nao_existe",
+        2,
+        2,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado {
+            seq: 2,
+            ok: false,
+            erro: Some(CodigoErroAcao::BotaoDesconhecido),
+        }
+    );
+    assert_eq!(srv.executor.chamadas().len(), 1);
+
+    // 3) Falha no executor responde acao_falhou sem vazar caminho ou argumentos.
+    srv.executor.definir_falha(Some(ErroAcao::FalhaAoIniciar));
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "prog_1", 3, 3,
+    )))
+    .await
+    .unwrap();
+    let texto_erro = ler_texto_servidor(&mut ws).await;
+    assert!(!texto_erro.contains(&caminho_secreto));
+    assert!(!texto_erro.contains("fabio pacheco"));
+    assert_eq!(
+        serde_json::from_str::<MensagemServidor>(&texto_erro).unwrap(),
+        MensagemServidor::Resultado {
+            seq: 3,
+            ok: false,
+            erro: Some(CodigoErroAcao::AcaoFalhou),
+        }
+    );
+
+    // 4) Tentativa de alterar config via WebSocket é recusada e não altera o layout.
+    let antes = srv.layout.obter();
+    for tentativa in [
+        r#"{"tipo":"layout","grade":{"linhas":1,"colunas":1},"paginas":[]}"#,
+        r#"{"tipo":"salvar_layout","grade":{"linhas":1,"colunas":1},"paginas":[]}"#,
+    ] {
+        ws.send(Message::text(tentativa)).await.unwrap();
+        assert_eq!(
+            ler_mensagem_servidor(&mut ws).await,
+            MensagemServidor::Erro {
+                codigo: CodigoErroProtocolo::MensagemInvalida,
+            }
+        );
+    }
+    assert_eq!(srv.layout.obter(), antes);
+
+    let _ = ws.close(None).await;
+    srv.encerrar().await;
 }

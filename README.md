@@ -2,7 +2,7 @@
 
 Decklume é um aplicativo open source para Linux e Windows que transforma um celular em painel de controle do PC por meio de uma página web em tela cheia na rede local ou via cabo USB.
 
-> **Estado atual:** conexão e **pareamento autenticado** prontos (Fatias 1 e 2), ainda **sem execução de ações reais** no PC. Sem parear e autenticar, o servidor recusa qualquer toque; após autenticado, o toque apenas aparece na janela do PC.
+> **Estado atual:** conexão, **pareamento autenticado** (Fatias 1 e 2) e **botões com editor e ações de programa, site e pasta** (Fatia 3a) prontos. Atalhos de teclado, monitoramento de hardware e controles de música entram nas próximas fatias.
 
 ## Como rodar
 
@@ -36,6 +36,16 @@ Gere o build antes do `cargo`: o app inclui as páginas prontas.
 2. **Pelo cabo USB:** clique em **Conectar**; o convite USB é de uso único, usa o modelo lido pelo `adb` e pareia diretamente sem confirmação manual.
 3. Depois de pareado, o celular salva a credencial localmente e autentica toda sessão por desafio-resposta HMAC-SHA256, assinando cada toque com contador crescente.
 4. Para remover o acesso de um aparelho, clique em **Revogar** e confirme na lista **Aparelhos pareados** — conexões ativas daquele aparelho são fechadas imediatamente.
+
+### Botões, páginas e ações no PC
+
+1. Na seção **Botões do painel** da janela do PC, ajuste o tamanho da grade (1–6 linhas × 1–8 colunas) e gerencie as páginas (criar, renomear e apagar com confirmação).
+2. Clique em qualquer célula da grade para configurar rótulo, cor (`#rrggbb`) e ação:
+   - **Abrir site:** aceita apenas endereços `http://` e `https://` (abertos via `xdg-open` no Linux ou `explorer.exe` no Windows).
+   - **Abrir programa:** caminho absoluto do executável e argumentos separados (um por linha), iniciados diretamente sem shell (`sh -c` / `cmd /c` nunca são usados).
+   - **Abrir pasta:** caminho absoluto de diretório existente.
+3. Clique em **Salvar** para gravar atomicamente em `config.json` (permissões `0700`/`0600` no Unix) e atualizar na hora todos os celulares autenticados, ou em **Testar** para executar a ação diretamente no PC.
+4. O celular recebe apenas ID, rótulo, cor e posição dos botões — nunca caminhos, URLs ou argumentos — e mostra retorno curto (**OK**, **Erro** ou **Indisponível**) no próprio botão tocado.
 
 ## Versão portátil para Windows
 

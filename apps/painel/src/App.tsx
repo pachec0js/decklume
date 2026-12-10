@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type TouchEvent } from 'react';
 import {
   ehIphone,
   estaEmTelaCheia,
@@ -28,11 +28,24 @@ const ROTULOS_CONEXAO: Record<EstadoConexao, string> = {
   sem_conexao: 'Sem conexão',
 };
 
+const LIMIAR_DESLIZE_PX = 50;
+
 function nomeValidoInicial(): string {
   const sugerido = sugerirNomeAparelho()
     .replace(/[\u0000-\u001F\u007F]/g, '')
     .trim();
   return sugerido.length > 0 ? sugerido : 'Celular';
+}
+
+function corTextoContraste(hex: string): '#04141f' | '#f8fafc' {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) {
+    return '#f8fafc';
+  }
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  const luminancia = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminancia > 0.6 ? '#04141f' : '#f8fafc';
 }
 
 export function App() {
@@ -60,6 +73,7 @@ export function App() {
       };
     });
   const [erroPareamento, setErroPareamento] = useState<string | null>(null);
+  const [paginaAtivaId, setPaginaAtivaId] = useState<string>('');
 
   const [emTelaCheia, setEmTelaCheia] = useState<boolean>(() =>
     estaEmTelaCheia(),
@@ -83,6 +97,7 @@ export function App() {
   const sentinelaWakeLockRef = useRef<WakeLockSentinel | null>(null);
   const desmontadoRef = useRef(false);
   const proximoPedidoIdRef = useRef(1);
+  const inicioToqueXRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (extrairSegredoDoFragmento(window.location.hash) !== null) {
@@ -112,7 +127,8 @@ export function App() {
   const {
     estado,
     estadoPareamento,
-    resultadoToque,
+    layout,
+    retornosBotoes,
     ultimoErroProtocolo,
     enviarToque,
   } = usarConexao({
@@ -183,8 +199,8 @@ export function App() {
     };
   }, [solicitarWakeLock]);
 
-  const aoClicarTestarToque = () => {
-    const enviou = enviarToque('teste');
+  const aoClicarBotao = (botaoId: string) => {
+    const enviou = enviarToque(botaoId);
     if (!enviou) {
       return;
     }
@@ -226,6 +242,39 @@ export function App() {
       valor: codigoLimpo,
       nome: nomeLimpo,
     });
+  };
+
+  const paginas = layout?.paginas ?? [];
+  const indicePaginaAtual = Math.max(
+    0,
+    paginas.findIndex((p) => p.id === paginaAtivaId),
+  );
+  const paginaAtual = paginas[indicePaginaAtual] ?? null;
+
+  const aoIniciarToqueDeslize = (evento: TouchEvent<HTMLDivElement>) => {
+    const toque = evento.changedTouches[0];
+    inicioToqueXRef.current = toque !== undefined ? toque.clientX : null;
+  };
+
+  const aoTerminarToqueDeslize = (evento: TouchEvent<HTMLDivElement>) => {
+    const inicioX = inicioToqueXRef.current;
+    inicioToqueXRef.current = null;
+    const toque = evento.changedTouches[0];
+    if (inicioX === null || toque === undefined || paginas.length <= 1) {
+      return;
+    }
+    const deltaX = toque.clientX - inicioX;
+    if (Math.abs(deltaX) < LIMIAR_DESLIZE_PX) {
+      return;
+    }
+    const proximoIndice =
+      deltaX < 0
+        ? Math.min(paginas.length - 1, indicePaginaAtual + 1)
+        : Math.max(0, indicePaginaAtual - 1);
+    const destino = paginas[proximoIndice];
+    if (destino !== undefined) {
+      setPaginaAtivaId(destino.id);
+    }
   };
 
   const mostrarBotaoTelaCheia =
@@ -329,44 +378,113 @@ export function App() {
               )}
             </form>
           )
+        ) : layout === null || paginaAtual === null ? (
+          <p className="aviso-sistema" role="status">
+            Carregando botões...
+          </p>
         ) : (
-          <button
-            type="button"
-            className="botao-principal"
-            disabled={estado !== 'conectado'}
-            onClick={aoClicarTestarToque}
+          <div
+            className="grade-painel"
+            data-testid="grade-painel"
+            data-linhas={layout.grade.linhas}
+            data-colunas={layout.grade.colunas}
+            onTouchStart={aoIniciarToqueDeslize}
+            onTouchEnd={aoTerminarToqueDeslize}
           >
-            Testar toque
-          </button>
+            {Array.from({ length: layout.grade.linhas }, (_, linha) =>
+              Array.from({ length: layout.grade.colunas }, (_, coluna) => {
+                const botao =
+                  paginaAtual.botoes.find(
+                    (b) => b.linha === linha && b.coluna === coluna,
+                  ) ?? null;
+                if (botao === null) {
+                  return (
+                    <div
+                      key={`${linha}-${coluna}`}
+                      className="celula-vazia"
+                      data-testid={`vazia-${linha}-${coluna}`}
+                      aria-hidden="true"
+                    />
+                  );
+                }
+                const retorno = retornosBotoes[botao.id];
+                return (
+                  <button
+                    key={botao.id}
+                    type="button"
+                    className={`botao-painel${
+                      retorno !== undefined ? ` retorno-${retorno.estado}` : ''
+                    }`}
+                    style={{
+                      backgroundColor: botao.cor,
+                      color: corTextoContraste(botao.cor),
+                    }}
+                    disabled={estado !== 'conectado'}
+                    data-linha={linha}
+                    data-coluna={coluna}
+                    onClick={() => aoClicarBotao(botao.id)}
+                  >
+                    <span className="rotulo-botao">{botao.rotulo}</span>
+                    {retorno !== undefined && (
+                      <span
+                        className="badge-retorno"
+                        data-testid={`retorno-${botao.id}`}
+                      >
+                        {retorno.texto}
+                      </span>
+                    )}
+                  </button>
+                );
+              }),
+            )}
+          </div>
         )}
 
-        <div className="mensagens" aria-live="polite">
-          {resultadoToque === 'recebido' && (
-            <p className="retorno-positivo">Recebido pelo PC</p>
-          )}
-          {resultadoToque === 'nao_recebido' && (
-            <p className="retorno-alerta">O PC não recebeu o toque</p>
-          )}
-          {ultimoErroProtocolo !== null && (
-            <p className="retorno-alerta">{ultimoErroProtocolo}</p>
-          )}
-          {erroTelaCheia !== null && (
-            <p className="retorno-alerta">{erroTelaCheia}</p>
-          )}
-          {mostrarAvisoWakeLock && (
-            <p className="aviso-sistema">
-              Ajuste o bloqueio automático da tela no aparelho
-            </p>
-          )}
-          {iphoneForaStandalone && (
-            <p className="aviso-sistema">
-              Toque em Compartilhar e depois em Adicionar à Tela de Início
-            </p>
-          )}
-        </div>
+        {(ultimoErroProtocolo !== null ||
+          erroTelaCheia !== null ||
+          mostrarAvisoWakeLock ||
+          iphoneForaStandalone) && (
+          <div className="mensagens" aria-live="polite">
+            {ultimoErroProtocolo !== null && (
+              <p className="retorno-alerta">{ultimoErroProtocolo}</p>
+            )}
+            {erroTelaCheia !== null && (
+              <p className="retorno-alerta">{erroTelaCheia}</p>
+            )}
+            {mostrarAvisoWakeLock && (
+              <p className="aviso-sistema">
+                Ajuste o bloqueio automático da tela no aparelho
+              </p>
+            )}
+            {iphoneForaStandalone && (
+              <p className="aviso-sistema">
+                Toque em Compartilhar e depois em Adicionar à Tela de Início
+              </p>
+            )}
+          </div>
+        )}
       </section>
 
       <footer className="rodape">
+        {pareadoNaTela && paginas.length > 0 && paginaAtual !== null && (
+          <nav className="abas-painel" role="tablist" aria-label="Páginas">
+            {paginas.map((pagina) => (
+              <button
+                key={pagina.id}
+                type="button"
+                role="tab"
+                aria-selected={pagina.id === paginaAtual.id}
+                className={
+                  pagina.id === paginaAtual.id ? 'aba-painel ativa' : 'aba-painel'
+                }
+                onClick={() => setPaginaAtivaId(pagina.id)}
+              >
+                {pagina.nome}
+              </button>
+            ))}
+          </nav>
+        )}
+
         <details className="diagnostico">
           <summary>Diagnóstico</summary>
           <dl className="lista-diagnostico">

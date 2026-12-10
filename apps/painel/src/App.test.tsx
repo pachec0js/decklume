@@ -7,6 +7,47 @@ import { CHAVE_STORAGE_APARELHO } from './credenciais';
 const CHAVE_TESTE = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
 const APARELHO_ID_TESTE = 'aparelho-teste-1';
 
+const LAYOUT_PADRAO_TESTE = {
+  tipo: 'layout',
+  revisao: 1,
+  grade: { linhas: 2, colunas: 3 },
+  paginas: [
+    {
+      id: 'principal',
+      nome: 'Principal',
+      botoes: [
+        {
+          id: 'btn-docs',
+          linha: 0,
+          coluna: 1,
+          rotulo: 'Docs',
+          cor: '#0ea5e9',
+        },
+        {
+          id: 'btn-pasta',
+          linha: 1,
+          coluna: 2,
+          rotulo: 'Pasta',
+          cor: '#22c55e',
+        },
+      ],
+    },
+    {
+      id: 'midia',
+      nome: 'Mídia',
+      botoes: [
+        {
+          id: 'btn-play',
+          linha: 0,
+          coluna: 0,
+          rotulo: 'Play',
+          cor: '#f59e0b',
+        },
+      ],
+    },
+  ],
+};
+
 class WebSocketFalso extends EventTarget {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
@@ -127,10 +168,15 @@ function configurarCredencialSalva() {
   );
 }
 
-function autenticarWs(ws: WebSocketFalso, desafio = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') {
+function autenticarWs(
+  ws: WebSocketFalso,
+  desafio = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  layout = LAYOUT_PADRAO_TESTE,
+) {
   ws.simularAbertura();
   ws.simularMensagem({ tipo: 'ola', versaoProtocolo: 2, desafio });
   ws.simularMensagem({ tipo: 'autenticado' });
+  ws.simularMensagem(layout);
 }
 
 function configurarAmbiente({
@@ -268,15 +314,16 @@ describe('Painel Decklume', () => {
       aparelhoId: APARELHO_ID_TESTE,
     });
 
-    const botaoToque = screen.getByRole('button', {
-      name: 'Testar toque',
-    }) as HTMLButtonElement;
-    expect(botaoToque.disabled).toBe(true);
+    expect(screen.getByText('Carregando botões...')).toBeTruthy();
 
     act(() => {
       ws.simularMensagem({ tipo: 'autenticado' });
+      ws.simularMensagem(LAYOUT_PADRAO_TESTE);
     });
-    expect(botaoToque.disabled).toBe(false);
+    const botaoDocs = screen.getByRole('button', {
+      name: 'Docs',
+    }) as HTMLButtonElement;
+    expect(botaoDocs.disabled).toBe(false);
   });
 
   it('pareia convite USB com #p= direto sem aguardando_confirmacao nem formulário e apaga fragmento', () => {
@@ -333,12 +380,13 @@ describe('Painel Decklume', () => {
 
     act(() => {
       ws.simularMensagem({ tipo: 'autenticado' });
+      ws.simularMensagem(LAYOUT_PADRAO_TESTE);
     });
 
-    const botaoToque = screen.getByRole('button', {
-      name: 'Testar toque',
+    const botaoDocs = screen.getByRole('button', {
+      name: 'Docs',
     }) as HTMLButtonElement;
-    expect(botaoToque.disabled).toBe(false);
+    expect(botaoDocs.disabled).toBe(false);
     expect(screen.getByTestId('status-conexao').textContent).toBe('Conectado');
   });
 
@@ -371,12 +419,13 @@ describe('Painel Decklume', () => {
 
     act(() => {
       ws.simularMensagem({ tipo: 'autenticado' });
+      ws.simularMensagem(LAYOUT_PADRAO_TESTE);
     });
 
-    const botaoToque = screen.getByRole('button', {
-      name: 'Testar toque',
+    const botaoDocs = screen.getByRole('button', {
+      name: 'Docs',
     }) as HTMLButtonElement;
-    expect(botaoToque.disabled).toBe(false);
+    expect(botaoDocs.disabled).toBe(false);
   });
 
   it('pareia por código de 12 caracteres e não reconecta em laço após pareamento_recusado', () => {
@@ -422,18 +471,15 @@ describe('Painel Decklume', () => {
     expect(WebSocketFalso.instancias).toHaveLength(1);
   });
 
-  it('autentica antes de habilitar Testar toque e apaga credencial ao receber nao_autorizado sem reconectar', () => {
+  it('autentica antes de habilitar botões da grade e apaga credencial ao receber nao_autorizado sem reconectar', () => {
     vi.useFakeTimers();
     configurarCredencialSalva();
     render(<App />);
 
     const status = screen.getByTestId('status-conexao');
-    const botaoToque = screen.getByRole('button', {
-      name: 'Testar toque',
-    }) as HTMLButtonElement;
 
     expect(status.textContent).toBe('Conectando');
-    expect(botaoToque.disabled).toBe(true);
+    expect(screen.getByText('Carregando botões...')).toBeTruthy();
 
     const ws = WebSocketFalso.instancias[0]!;
     act(() => {
@@ -445,19 +491,22 @@ describe('Painel Decklume', () => {
       });
     });
 
-    // Após `ola`, enviou `autenticar`, mas continua desabilitado até `autenticado`.
+    // Após `ola`, enviou `autenticar`, mas continua Conectando até `autenticado`.
     expect(JSON.parse(ws.enviados[0]!)).toMatchObject({
       tipo: 'autenticar',
       aparelhoId: APARELHO_ID_TESTE,
     });
     expect(status.textContent).toBe('Conectando');
-    expect(botaoToque.disabled).toBe(true);
 
     act(() => {
       ws.simularMensagem({ tipo: 'autenticado' });
+      ws.simularMensagem(LAYOUT_PADRAO_TESTE);
     });
     expect(status.textContent).toBe('Conectado');
-    expect(botaoToque.disabled).toBe(false);
+    const botaoDocs = screen.getByRole('button', {
+      name: 'Docs',
+    }) as HTMLButtonElement;
+    expect(botaoDocs.disabled).toBe(false);
 
     // Receber nao_autorizado apaga credencial e volta à tela de pareamento sem reconectar.
     act(() => {
@@ -477,7 +526,8 @@ describe('Painel Decklume', () => {
     expect(WebSocketFalso.instancias).toHaveLength(1);
   });
 
-  it('envia contador crescente por sessão e confirma apenas resultado com o mesmo seq', () => {
+  it('envia contador crescente com botaoId e mostra retorno curto apenas no botão correspondente', () => {
+    vi.useFakeTimers();
     configurarCredencialSalva();
     render(<App />);
     const ws = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
@@ -485,48 +535,68 @@ describe('Painel Decklume', () => {
       autenticarWs(ws);
     });
 
-    const botaoToque = screen.getByRole('button', { name: 'Testar toque' });
+    const botaoDocs = screen.getByRole('button', { name: 'Docs' });
 
-    fireEvent.click(botaoToque);
+    fireEvent.click(botaoDocs);
     expect(ws.enviados).toHaveLength(2);
     expect(JSON.parse(ws.enviados[1]!)).toMatchObject({
       tipo: 'pressionar',
-      botaoId: 'teste',
+      botaoId: 'btn-docs',
       seq: 1,
       contador: 1,
     });
     expect(typeof JSON.parse(ws.enviados[1]!).mac).toBe('string');
-    expect(screen.queryByText('Recebido pelo PC')).toBeNull();
+    expect(screen.queryByTestId('retorno-btn-docs')).toBeNull();
 
-    // Resultado com seq diferente não confirma o toque atual.
+    // Resultado com seq diferente é ignorado.
     act(() => {
       ws.simularMensagem({ tipo: 'resultado', seq: 99, ok: true });
     });
-    expect(screen.queryByText('Recebido pelo PC')).toBeNull();
+    expect(screen.queryByTestId('retorno-btn-docs')).toBeNull();
 
-    // Resultado com o seq 1 confirma.
+    // Resultado com seq 1 mostra OK no botão e some após o prazo curto.
     act(() => {
       ws.simularMensagem({ tipo: 'resultado', seq: 1, ok: true });
     });
-    expect(screen.getByText('Recebido pelo PC')).toBeTruthy();
+    expect(screen.getByTestId('retorno-btn-docs').textContent).toBe('OK');
 
-    // Novo toque incrementa seq e contador.
-    fireEvent.click(botaoToque);
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(screen.queryByTestId('retorno-btn-docs')).toBeNull();
+
+    // Novo toque incrementa seq e contador, e exibe erro curto no botão.
+    fireEvent.click(botaoDocs);
     expect(JSON.parse(ws.enviados[2]!)).toMatchObject({
       tipo: 'pressionar',
-      botaoId: 'teste',
+      botaoId: 'btn-docs',
       seq: 2,
       contador: 2,
     });
-    expect(screen.queryByText('Recebido pelo PC')).toBeNull();
 
     act(() => {
-      ws.simularMensagem({ tipo: 'resultado', seq: 2, ok: true });
+      ws.simularMensagem({
+        tipo: 'resultado',
+        seq: 2,
+        ok: false,
+        erro: 'acao_falhou',
+      });
     });
-    expect(screen.getByText('Recebido pelo PC')).toBeTruthy();
+    expect(screen.getByTestId('retorno-btn-docs').textContent).toBe('Erro');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pasta' }));
+    act(() => {
+      ws.simularMensagem({
+        tipo: 'resultado',
+        seq: 3,
+        ok: false,
+        erro: 'botao_desconhecido',
+      });
+    });
+    expect(screen.getByTestId('retorno-btn-pasta').textContent).toBe('Indisponível');
   });
 
-  it('apaga a confirmação do toque anterior quando a conexão cai', () => {
+  it('apaga o retorno curto dos botões quando a conexão cai', () => {
     vi.useFakeTimers();
     configurarCredencialSalva();
     render(<App />);
@@ -534,46 +604,109 @@ describe('Painel Decklume', () => {
     act(() => {
       autenticarWs(ws);
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Testar toque' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Docs' }));
     act(() => ws.simularMensagem({ tipo: 'resultado', seq: 1, ok: true }));
-    expect(screen.getByText('Recebido pelo PC')).toBeTruthy();
+    expect(screen.getByTestId('retorno-btn-docs').textContent).toBe('OK');
 
     act(() => {
       ws.close();
       vi.advanceTimersByTime(0);
     });
     expect(screen.getByTestId('status-conexao').textContent).toBe('Sem conexão');
-    expect(screen.queryByText('Recebido pelo PC')).toBeNull();
+    expect(screen.queryByTestId('retorno-btn-docs')).toBeNull();
   });
 
-  it('mostra "O PC não recebeu o toque" quando resultado tem ok:false para o seq pendente', () => {
+  it('desenha a grade nas posições corretas, troca página por aba/deslize e atualiza ao receber novo layout', () => {
     configurarCredencialSalva();
     render(<App />);
-    const ws = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
+    const ws = WebSocketFalso.instancias[0]!;
     act(() => {
       autenticarWs(ws);
     });
 
-    const botaoToque = screen.getByRole('button', { name: 'Testar toque' });
-    fireEvent.click(botaoToque);
+    const grade = screen.getByTestId('grade-painel');
+    expect(grade.getAttribute('data-linhas')).toBe('2');
+    expect(grade.getAttribute('data-colunas')).toBe('3');
+    expect(screen.getByTestId('vazia-0-0')).toBeTruthy();
+    const docs = screen.getByRole('button', { name: 'Docs' });
+    expect(docs.getAttribute('data-linha')).toBe('0');
+    expect(docs.getAttribute('data-coluna')).toBe('1');
+    const pasta = screen.getByRole('button', { name: 'Pasta' });
+    expect(pasta.getAttribute('data-linha')).toBe('1');
+    expect(pasta.getAttribute('data-coluna')).toBe('2');
+
+    // Troca para a página Mídia pela aba inferior.
+    fireEvent.click(screen.getByRole('tab', { name: 'Mídia' }));
+    expect(screen.getByRole('button', { name: 'Play' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Docs' })).toBeNull();
+
+    // Novo layout mantendo a página Mídia deve permanecer nela e atualizar seus botões.
+    act(() => {
+      ws.simularMensagem({
+        tipo: 'layout',
+        revisao: 2,
+        grade: { linhas: 2, colunas: 3 },
+        paginas: [
+          LAYOUT_PADRAO_TESTE.paginas[0]!,
+          {
+            id: 'midia',
+            nome: 'Mídia',
+            botoes: [
+              {
+                id: 'btn-pause',
+                linha: 0,
+                coluna: 1,
+                rotulo: 'Pause',
+                cor: '#ef4444',
+              },
+            ],
+          },
+        ],
+      });
+    });
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy();
+
+    // Deslize para a direita volta para Principal.
+    fireEvent.touchStart(screen.getByTestId('grade-painel'), {
+      changedTouches: [{ clientX: 40 }],
+    });
+    fireEvent.touchEnd(screen.getByTestId('grade-painel'), {
+      changedTouches: [{ clientX: 160 }],
+    });
+    expect(screen.getByRole('button', { name: 'Docs' })).toBeTruthy();
+
+    // Deslize para a esquerda avança para Mídia; depois um layout que remove Mídia volta à primeira página.
+    fireEvent.touchStart(screen.getByTestId('grade-painel'), {
+      changedTouches: [{ clientX: 180 }],
+    });
+    fireEvent.touchEnd(screen.getByTestId('grade-painel'), {
+      changedTouches: [{ clientX: 60 }],
+    });
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy();
 
     act(() => {
-      ws.simularMensagem({ tipo: 'resultado', seq: 99, ok: false });
+      ws.simularMensagem({
+        tipo: 'layout',
+        revisao: 3,
+        grade: { linhas: 1, colunas: 2 },
+        paginas: [
+          {
+            id: 'principal',
+            nome: 'Principal',
+            botoes: [
+              {
+                id: 'btn-novo',
+                linha: 0,
+                coluna: 0,
+                rotulo: 'Atualizado',
+                cor: '#10b981',
+              },
+            ],
+          },
+        ],
+      });
     });
-    expect(screen.queryByText('O PC não recebeu o toque')).toBeNull();
-
-    act(() => {
-      ws.simularMensagem({ tipo: 'resultado', seq: 1, ok: false });
-    });
-    expect(screen.getByText('O PC não recebeu o toque')).toBeTruthy();
-
-    fireEvent.click(botaoToque);
-    expect(screen.queryByText('O PC não recebeu o toque')).toBeNull();
-
-    act(() => {
-      ws.simularMensagem({ tipo: 'resultado', seq: 2, ok: true });
-    });
-    expect(screen.getByText('Recebido pelo PC')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Atualizado' })).toBeTruthy();
   });
 
   it('reconecta com espera crescente (1, 2, 4, 8, 15s), zera após autenticado e limpa ao desmontar', () => {
@@ -756,12 +889,12 @@ describe('Painel Decklume', () => {
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Testar toque' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Docs' }));
     });
     expect(requestWakeLock).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Testar toque' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Docs' }));
     });
     expect(requestWakeLock).toHaveBeenCalledTimes(1);
 

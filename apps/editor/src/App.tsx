@@ -8,6 +8,7 @@ import {
   type PedidoPareamento,
   type Rede,
 } from './api';
+import { EditorLayout } from './EditorLayout';
 
 interface Toque {
   id: number;
@@ -237,6 +238,8 @@ export function App() {
           </div>
         </section>
       )}
+
+      <EditorLayout />
 
       <div className="colunas">
         <section aria-labelledby="titulo-usb">

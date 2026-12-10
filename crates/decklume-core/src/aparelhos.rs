@@ -2,21 +2,19 @@
 
 use std::collections::HashSet;
 use std::fmt;
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::ErrorKind;
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+
+use crate::persistencia::{
+    agora_unix_segundos as agora_unix_persistencia, caminho_em_config_dir, gravar_atomico,
+    preservar_arquivo_invalido as preservar_arquivo,
+};
 
 /// Versão atual do formato de `aparelhos.json`.
 pub const VERSAO_ARQUIVO_APARELHOS: u32 = 1;
@@ -30,7 +28,6 @@ pub const TAMANHO_ID_APARELHO: usize = 16;
 /// Tamanho máximo permitido para o nome de um aparelho (em caracteres Unicode).
 pub const TAMANHO_MAXIMO_NOME_APARELHO: usize = 40;
 
-const NOME_PASTA_CONFIG: &str = "decklume";
 const NOME_ARQUIVO_APARELHOS: &str = "aparelhos.json";
 
 /// Chave secreta de 32 bytes associada a um aparelho pareado.
@@ -156,15 +153,12 @@ pub enum ErroArmazenamento {
 
 /// Retorna o caminho padrão `<config_dir>/decklume/aparelhos.json`.
 pub fn caminho_arquivo_padrao() -> Result<PathBuf, ErroArmazenamento> {
-    let base = dirs::config_dir().ok_or(ErroArmazenamento::PastaConfiguracaoIndisponivel)?;
-    Ok(base.join(NOME_PASTA_CONFIG).join(NOME_ARQUIVO_APARELHOS))
+    caminho_em_config_dir(NOME_ARQUIVO_APARELHOS)
 }
 
 /// Retorna o timestamp Unix atual em segundos.
 pub fn agora_unix_segundos() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    agora_unix_persistencia()
 }
 
 /// Limpa o nome enviado pelo celular para conter de 1 a 40 caracteres imprimíveis.
@@ -227,7 +221,7 @@ impl ArmazenamentoAparelhos {
                 });
             }
             Err(_) => {
-                preservar_arquivo_invalido(&caminho)?;
+                preservar_arquivo(&caminho, "arquivo de aparelhos")?;
                 return Ok(Self {
                     caminho,
                     aparelhos: Vec::new(),
@@ -238,7 +232,7 @@ impl ArmazenamentoAparelhos {
         match interpretar_arquivo_json(&conteudo) {
             Some(aparelhos) => Ok(Self { caminho, aparelhos }),
             None => {
-                preservar_arquivo_invalido(&caminho)?;
+                preservar_arquivo(&caminho, "arquivo de aparelhos")?;
                 Ok(Self {
                     caminho,
                     aparelhos: Vec::new(),
@@ -336,13 +330,6 @@ impl ArmazenamentoAparelhos {
     }
 
     fn salvar(&self) -> Result<(), ErroArmazenamento> {
-        let pasta = self
-            .caminho
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        garantir_pasta_segura(pasta)?;
-
         let arquivo_json = ArquivoAparelhosJson {
             versao: VERSAO_ARQUIVO_APARELHOS,
             aparelhos: self
@@ -358,40 +345,7 @@ impl ArmazenamentoAparelhos {
                 .collect(),
         };
         let conteudo = serde_json::to_string_pretty(&arquivo_json)?;
-
-        let mut sufixo = [0_u8; 8];
-        getrandom::fill(&mut sufixo).map_err(|_| ErroArmazenamento::FalhaAleatoriedade)?;
-        let nome_base = self
-            .caminho
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(NOME_ARQUIVO_APARELHOS);
-        let caminho_temp = pasta.join(format!(
-            ".{nome_base}.tmp-{}",
-            URL_SAFE_NO_PAD.encode(sufixo)
-        ));
-
-        let resultado = (|| -> Result<(), ErroArmazenamento> {
-            let mut opcoes = OpenOptions::new();
-            opcoes.write(true).create_new(true);
-            #[cfg(unix)]
-            opcoes.mode(0o600);
-
-            let mut arquivo = opcoes.open(&caminho_temp)?;
-            arquivo.write_all(conteudo.as_bytes())?;
-            arquivo.sync_all()?;
-            drop(arquivo);
-
-            std::fs::rename(&caminho_temp, &self.caminho)?;
-            sincronizar_pasta(pasta);
-            Ok(())
-        })();
-
-        if resultado.is_err() {
-            let _ = std::fs::remove_file(&caminho_temp);
-        }
-
-        resultado
+        gravar_atomico(&self.caminho, &conteudo)
     }
 }
 
@@ -424,53 +378,6 @@ fn interpretar_arquivo_json(conteudo: &str) -> Option<Vec<AparelhoArmazenado>> {
 
     Some(saida)
 }
-
-fn preservar_arquivo_invalido(caminho: &Path) -> Result<(), ErroArmazenamento> {
-    let pasta = caminho
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let nome_base = caminho
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(NOME_ARQUIVO_APARELHOS);
-    let ts = agora_unix_segundos();
-
-    let mut destino = pasta.join(format!("{nome_base}.invalido-{ts}"));
-    let mut tentativa = 1_u32;
-    while destino.exists() {
-        destino = pasta.join(format!("{nome_base}.invalido-{ts}-{tentativa}"));
-        tentativa += 1;
-    }
-
-    std::fs::rename(caminho, &destino)?;
-    tracing::warn!(
-        arquivo_preservado = %destino.display(),
-        "arquivo de aparelhos corrompido ou com versão desconhecida; preservado sem sobrescrever"
-    );
-    Ok(())
-}
-
-fn garantir_pasta_segura(pasta: &Path) -> Result<(), std::io::Error> {
-    if pasta.exists() {
-        return Ok(());
-    }
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(pasta)
-}
-
-#[cfg(unix)]
-fn sincronizar_pasta(pasta: &Path) {
-    if let Ok(dir) = File::open(pasta) {
-        let _ = dir.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sincronizar_pasta(_pasta: &Path) {}
 
 #[cfg(test)]
 mod tests {

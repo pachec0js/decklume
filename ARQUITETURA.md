@@ -73,6 +73,7 @@ Cada recurso que depende do sistema fica atrás de um trait, com implementaçõe
 - **iPhone:** "Adicionar à Tela de Início"; abre sem as barras do Safari.
 - **Limite:** recursos como Wake Lock e service worker exigem contexto seguro. `localhost` (USB) atende; `http://IP` (Wi-Fi) não. No Wi-Fi, o painel orienta a ajustar o bloqueio automático do aparelho. Não prometemos PWA instalável completa por Wi-Fi no Android.
 - O comportamento exato por aparelho é validado na fatia 1, antes de construir o resto.
+- **Resultado real (09/12/2026, Fabio, Windows do notebook de um amigo + Android):** "Entrar em tela cheia" sumiu com a barra do navegador e a de status, tanto por USB quanto por Wi-Fi. iPhone ainda não testado.
 
 ## 4. Segurança
 

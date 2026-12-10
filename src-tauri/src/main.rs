@@ -6,9 +6,9 @@ mod rede;
 
 use std::net::Ipv4Addr;
 
-use controle::{Controle, ConviteResposta, Estado};
+use controle::{Controle, ConviteResposta, ErroComandoLayout, Estado};
 use decklume_core::usb::{self, AdbDoSistema, Aparelho};
-use decklume_core::{EventoPainel, PORTA_PADRAO, ResumoAparelho};
+use decklume_core::{ConfigLayout, EventoPainel, PORTA_PADRAO, ResumoAparelho};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::mpsc;
@@ -110,6 +110,24 @@ async fn revogar_aparelho(
     controle.revogar_aparelho(&aparelho_id)
 }
 
+#[tauri::command]
+async fn obter_layout(controle: State<'_, Controle>) -> Result<ConfigLayout, String> {
+    Ok(controle.obter_layout())
+}
+
+#[tauri::command]
+async fn salvar_layout(
+    layout: ConfigLayout,
+    controle: State<'_, Controle>,
+) -> Result<ConfigLayout, ErroComandoLayout> {
+    controle.salvar_layout(layout)
+}
+
+#[tauri::command]
+async fn testar_botao(botao_id: String, controle: State<'_, Controle>) -> Result<(), String> {
+    controle.testar_botao(&botao_id).await
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -162,7 +180,10 @@ fn main() {
             cancelar_convite,
             responder_pareamento,
             listar_aparelhos,
-            revogar_aparelho
+            revogar_aparelho,
+            obter_layout,
+            salvar_layout,
+            testar_botao
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o Decklume");

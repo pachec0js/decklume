@@ -6,12 +6,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::aparelhos::limpar_nome_aparelho;
+use crate::layout::{Grade, LayoutPublico, PaginaPublica};
 
 /// Versão atual do protocolo WebSocket.
 pub const VERSAO_PROTOCOLO: u32 = 2;
 
-/// Tamanho máximo permitido para mensagem e frame WebSocket (em bytes).
+/// Tamanho máximo permitido para mensagem e frame WebSocket recebidos do cliente (em bytes).
 pub const TAMANHO_MAXIMO_MENSAGEM: usize = 4096;
+
+/// Tamanho máximo permitido para mensagem enviada do PC ao celular (256 KiB).
+///
+/// Apenas mensagens PC → celular (como `layout` com até 20 páginas × 48 botões) usam este teto;
+/// o limite de entrada do celular para o PC permanece estritamente em `TAMANHO_MAXIMO_MENSAGEM`.
+pub const TAMANHO_MAXIMO_MENSAGEM_SERVIDOR: usize = 262_144;
 
 /// Tamanho máximo permitido para o identificador de um botão.
 pub const TAMANHO_MAXIMO_BOTAO_ID: usize = 64;
@@ -105,9 +112,17 @@ pub enum CodigoErroProtocolo {
     MensagemRejeitada,
 }
 
+/// Códigos genéricos de erro retornados em `resultado` (nunca expõem caminhos, URLs ou argumentos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodigoErroAcao {
+    BotaoDesconhecido,
+    AcaoFalhou,
+}
+
 /// Mensagem enviada pelo PC para o celular.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "tipo", rename_all = "snake_case")]
+#[serde(tag = "tipo", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MensagemServidor {
     Ola {
         #[serde(rename = "versaoProtocolo")]
@@ -121,13 +136,30 @@ pub enum MensagemServidor {
         chave: String,
     },
     Autenticado,
+    Layout {
+        revisao: u64,
+        grade: Grade,
+        paginas: Vec<PaginaPublica>,
+    },
     Resultado {
         seq: u32,
         ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        erro: Option<CodigoErroAcao>,
     },
     Erro {
         codigo: CodigoErroProtocolo,
     },
+}
+
+impl From<LayoutPublico> for MensagemServidor {
+    fn from(layout: LayoutPublico) -> Self {
+        Self::Layout {
+            revisao: layout.revisao,
+            grade: layout.grade,
+            paginas: layout.paginas,
+        }
+    }
 }
 
 impl fmt::Debug for MensagemServidor {
@@ -148,10 +180,21 @@ impl fmt::Debug for MensagemServidor {
                 .field("chave", &"[oculta]")
                 .finish(),
             Self::Autenticado => f.write_str("Autenticado"),
-            Self::Resultado { seq, ok } => f
+            Self::Layout {
+                revisao,
+                grade,
+                paginas,
+            } => f
+                .debug_struct("Layout")
+                .field("revisao", revisao)
+                .field("grade", grade)
+                .field("quantidade_paginas", &paginas.len())
+                .finish(),
+            Self::Resultado { seq, ok, erro } => f
                 .debug_struct("Resultado")
                 .field("seq", seq)
                 .field("ok", ok)
+                .field("erro", erro)
                 .finish(),
             Self::Erro { codigo } => f.debug_struct("Erro").field("codigo", codigo).finish(),
         }
@@ -393,8 +436,28 @@ mod tests {
             r#"{"tipo":"autenticado"}"#
         );
         assert_eq!(
-            serializar_mensagem_servidor(&MensagemServidor::Resultado { seq: 7, ok: true }),
+            serializar_mensagem_servidor(&MensagemServidor::Resultado {
+                seq: 7,
+                ok: true,
+                erro: None,
+            }),
             r#"{"tipo":"resultado","seq":7,"ok":true}"#
+        );
+        assert_eq!(
+            serializar_mensagem_servidor(&MensagemServidor::Resultado {
+                seq: 8,
+                ok: false,
+                erro: Some(CodigoErroAcao::BotaoDesconhecido),
+            }),
+            r#"{"tipo":"resultado","seq":8,"ok":false,"erro":"botao_desconhecido"}"#
+        );
+        assert_eq!(
+            serializar_mensagem_servidor(&MensagemServidor::Resultado {
+                seq: 9,
+                ok: false,
+                erro: Some(CodigoErroAcao::AcaoFalhou),
+            }),
+            r#"{"tipo":"resultado","seq":9,"ok":false,"erro":"acao_falhou"}"#
         );
         for (codigo, esperado) in [
             (
@@ -461,5 +524,37 @@ mod tests {
         assert!(!format!("{m1:?}").contains(seg));
         assert!(!format!("{m2:?}").contains(cod));
         assert!(!format!("{m3:?}").contains(chave));
+    }
+
+    #[test]
+    fn serializa_layout_sem_acao_e_recusa_campo_desconhecido() {
+        use crate::layout::{BotaoPublico, PaginaPublica};
+
+        let layout = LayoutPublico {
+            revisao: 3,
+            grade: Grade {
+                linhas: 2,
+                colunas: 4,
+            },
+            paginas: vec![PaginaPublica {
+                id: "p1".to_owned(),
+                nome: "Principal".to_owned(),
+                botoes: vec![BotaoPublico {
+                    id: "b1".to_owned(),
+                    linha: 0,
+                    coluna: 1,
+                    rotulo: "Docs".to_owned(),
+                    cor: "#0ea5e9".to_owned(),
+                }],
+            }],
+        };
+
+        let json = serializar_mensagem_servidor(&MensagemServidor::from(layout));
+        assert!(json.contains(r#""tipo":"layout""#));
+        assert!(json.contains(r#""revisao":3"#));
+        assert!(!json.contains("acao"));
+
+        let com_extra = r#"{"tipo":"resultado","seq":1,"ok":true,"extra":1}"#;
+        assert!(serde_json::from_str::<MensagemServidor>(com_extra).is_err());
     }
 }

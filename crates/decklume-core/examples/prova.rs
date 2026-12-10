@@ -7,8 +7,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use decklume_core::{
-    ConfigServidor, ControleAcesso, ENDERECO_PADRAO, ErroServidor, EventoPainel, PORTA_PADRAO,
-    caminho_arquivo_padrao, vincular_servidor,
+    ConfigServidor, ControleAcesso, ENDERECO_PADRAO, ErroServidor, EventoPainel, ExecutorSistema,
+    GerenciadorLayout, PORTA_PADRAO, caminho_arquivo_padrao, caminho_config_padrao,
+    vincular_servidor,
 };
 use tokio::sync::mpsc;
 use tracing::Level;
@@ -51,9 +52,26 @@ async fn main() -> ExitCode {
         }
     };
 
+    let caminho_config = match caminho_config_padrao() {
+        Ok(caminho) => caminho,
+        Err(erro) => {
+            eprintln!("Erro ao localizar arquivo de configuração: {erro}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let layout = match GerenciadorLayout::carregar(caminho_config) {
+        Ok(layout) => Arc::new(layout),
+        Err(erro) => {
+            eprintln!("Erro ao carregar configuração do painel: {erro}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let executor = Arc::new(ExecutorSistema);
     let (emissor, mut receptor) = mpsc::channel::<EventoPainel>(64);
 
-    let servidor = match vincular_servidor(config, emissor, acesso).await {
+    let servidor = match vincular_servidor(config, emissor, acesso, layout, executor).await {
         Ok(srv) => srv,
         Err(erro) => {
             eprintln!("{}", formatar_erro_servidor(&erro));

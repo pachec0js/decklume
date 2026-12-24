@@ -3,8 +3,11 @@
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Once, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, Once};
+#[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 
 use thiserror::Error;
@@ -302,6 +305,7 @@ struct AmbienteSessao<'a> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TipoEntradaSocket {
     SocketUnix,

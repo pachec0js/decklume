@@ -2029,3 +2029,169 @@ async fn desconectar_exceto_fecha_conexao_nao_autenticada_e_impede_autenticacao(
 
     srv.encerrar().await;
 }
+
+/// Encerra a sessão com toques válidos ainda não lidos pelo servidor e confere que o celular
+/// recebe o aviso e o Close, que o TCP termina sem reset e que nenhum toque é executado.
+async fn verificar_encerramento_com_toques_pendentes(
+    encerrar_sessao: impl FnOnce(&ServidorTeste, &str),
+    codigo_erro: CodigoErroProtocolo,
+    codigo_close: u16,
+    motivo_close: &str,
+) {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    encerrar_sessao(&srv, &aparelho_id);
+    for n in 1..=5_u32 {
+        ws.send(Message::text(montar_pressionar(
+            &chave,
+            &desafio,
+            "teste",
+            n,
+            u64::from(n),
+        )))
+        .await
+        .expect("enviar toque logo após o encerramento");
+    }
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: codigo_erro
+        }
+    );
+
+    // O cliente ainda não leu o Close: este toque chega com o servidor já descartando.
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 6, 6,
+    )))
+    .await
+    .expect("a conexão deve continuar aberta até o cliente ler o Close");
+
+    let fechamento = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout aguardando o Close");
+    match fechamento {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), codigo_close);
+            assert_eq!(frame.reason.as_str(), motivo_close);
+        }
+        outro => panic!("esperava close {codigo_close} {motivo_close}, recebeu {outro:?}"),
+    }
+
+    // `None` é o fim normal do TCP; um reset apareceria aqui como `Some(Err(_))`.
+    let fim = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout aguardando o fim da conexão");
+    assert!(
+        fim.is_none(),
+        "a conexão deveria terminar sem reset: {fim:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(srv.executor.chamadas().is_empty());
+    assert!(srv.eventos.try_recv().is_err());
+
+    srv.encerrar().await;
+}
+
+fn desconectar_todas(srv: &ServidorTeste) {
+    let (sessoes, _) = srv
+        .controle_sessoes
+        .desconectar_exceto(&srv.acesso, &std::collections::HashSet::new());
+    assert_eq!(sessoes, 1);
+}
+
+#[tokio::test]
+async fn desconectar_com_toques_pendentes_entrega_aviso_e_fecha_sem_reset() {
+    verificar_encerramento_com_toques_pendentes(
+        |srv, _| desconectar_todas(srv),
+        CodigoErroProtocolo::DesconectadoPeloPc,
+        1000,
+        "desconectado_pelo_pc",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn revogar_com_toques_pendentes_entrega_aviso_e_fecha_sem_reset() {
+    verificar_encerramento_com_toques_pendentes(
+        |srv, aparelho_id| assert!(srv.acesso.revogar_aparelho(aparelho_id).unwrap()),
+        CodigoErroProtocolo::NaoAutorizado,
+        1008,
+        "aparelho_revogado",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cliente_que_envia_sem_parar_apos_desconectar_e_derrubado_no_prazo() {
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, _aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    desconectar_todas(&srv);
+    let inicio = std::time::Instant::now();
+
+    // Só envia: sem ler, o cliente nunca responde ao Close.
+    let envio = async {
+        for n in 1..=u32::MAX {
+            let toque = montar_pressionar(&chave, &desafio, "teste", n, u64::from(n));
+            if ws.send(Message::text(toque)).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), envio)
+        .await
+        .expect("o servidor deveria derrubar o cliente que não para de enviar");
+
+    let duracao = inicio.elapsed();
+    assert!(
+        (Duration::from_millis(900)..Duration::from_millis(2000)).contains(&duracao),
+        "o prazo total de 1 s não foi respeitado: {duracao:?}"
+    );
+    assert!(srv.executor.chamadas().is_empty());
+    assert!(srv.eventos.try_recv().is_err());
+
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn desligar_servidor_interrompe_espera_pelo_fechamento_do_cliente() {
+    use tokio::io::AsyncReadExt;
+
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, _aparelho_id, _chave, _desafio) = conectar_e_autenticar(&mut srv).await;
+
+    desconectar_todas(&srv);
+    let inicio = std::time::Instant::now();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::DesconectadoPeloPc,
+        }
+    );
+
+    // Lê o TCP direto, sem passar pelo WebSocket, para o cliente não responder ao Close.
+    let mut restante = [0_u8; 256];
+    let espera_curta = tokio::time::timeout(Duration::from_millis(100), async {
+        while ws.get_mut().read(&mut restante).await.is_ok_and(|n| n > 0) {}
+    })
+    .await;
+    assert!(
+        espera_curta.is_err(),
+        "o servidor deveria estar esperando o cliente fechar"
+    );
+
+    srv.encerrar().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ws.get_mut().read(&mut restante).await.is_ok_and(|n| n > 0) {}
+    })
+    .await
+    .expect("a conexão deveria cair ao desligar o servidor");
+    assert!(
+        inicio.elapsed() < Duration::from_millis(800),
+        "desligar deveria interromper a espera de 1 s: {:?}",
+        inicio.elapsed()
+    );
+}

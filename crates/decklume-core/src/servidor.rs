@@ -44,6 +44,11 @@ const PRAZO_ENCERRAMENTO: Duration = Duration::from_secs(2);
 /// Tempo máximo para avisar um celular de que a conexão será fechada.
 const PRAZO_AVISO_FECHAMENTO: Duration = Duration::from_millis(500);
 
+/// Tempo total, somando todas as mensagens, para o celular fechar a conexão depois do Close.
+/// Fica abaixo de `PRAZO_ENCERRAMENTO` e impede que um cliente que não para de enviar segure
+/// a conexão.
+const PRAZO_DESCARTE_APOS_FECHAMENTO: Duration = Duration::from_secs(1);
+
 const NOME_APLICACAO: &str = "decklume";
 const VERSAO_CRATE: &str = env!("CARGO_PKG_VERSION");
 
@@ -558,9 +563,14 @@ enum AcaoMensagem {
     Encerrar,
 }
 
-async fn enviar_aviso_encerramento_e_fechar(
+/// Avisa o celular, envia o Close e espera o cliente fechar.
+///
+/// Recebe os `guardas` da sessão para soltá-los antes da espera: a sessão já acabou e não pode
+/// continuar listada como ativa só porque o TCP ainda está terminando.
+async fn enviar_aviso_encerramento_e_fechar<G>(
     socket: &mut WebSocket,
     motivo: MotivoEncerramentoSessao,
+    guardas: G,
 ) {
     match motivo {
         MotivoEncerramentoSessao::AparelhoRevogado => {
@@ -584,6 +594,17 @@ async fn enviar_aviso_encerramento_e_fechar(
             fechar_com_motivo(socket, 1000, "desconectado_pelo_pc").await;
         }
     }
+    drop(guardas);
+    descartar_ate_cliente_fechar(socket).await;
+}
+
+/// Lê e descarta, sem interpretar nem responder, o que o cliente ainda enviar depois do Close.
+///
+/// Fechar o TCP com dados não lidos gera um reset, e no Windows o reset apaga o aviso que o
+/// celular ainda não leu.
+async fn descartar_ate_cliente_fechar(socket: &mut WebSocket) {
+    let descarte = async { while ler_proximo_quadro(socket.recv().await).is_some() {} };
+    let _ = tokio::time::timeout(PRAZO_DESCARTE_APOS_FECHAMENTO, descarte).await;
 }
 
 async fn atender_mensagens(
@@ -627,7 +648,7 @@ async fn atender_mensagens(
                     biased;
                     motivo = encerramento_rx => {
                         let motivo = motivo.unwrap_or(MotivoEncerramentoSessao::AparelhoRevogado);
-                        enviar_aviso_encerramento_e_fechar(socket, motivo).await;
+                        enviar_aviso_encerramento_e_fechar(socket, motivo, sessao_ws).await;
                         return;
                     }
                     alteracao = layout_rx.changed() => {
@@ -804,7 +825,8 @@ async fn tratar_mensagem_nao_autenticada(
                         return ResultadoPreAuth::Encerrar;
                     };
                     if let Ok(motivo) = encerramento_rx.try_recv() {
-                        enviar_aviso_encerramento_e_fechar(socket, motivo).await;
+                        let guardas = (registro, guarda_servidor);
+                        enviar_aviso_encerramento_e_fechar(socket, motivo, guardas).await;
                         return ResultadoPreAuth::Encerrar;
                     }
                     let mut layout_rx = estado.layout.assinar();
@@ -812,7 +834,8 @@ async fn tratar_mensagem_nao_autenticada(
                         return ResultadoPreAuth::Encerrar;
                     }
                     if let Ok(motivo) = encerramento_rx.try_recv() {
-                        enviar_aviso_encerramento_e_fechar(socket, motivo).await;
+                        let guardas = (registro, guarda_servidor);
+                        enviar_aviso_encerramento_e_fechar(socket, motivo, guardas).await;
                         return ResultadoPreAuth::Encerrar;
                     }
                     let inicial = layout_rx.borrow_and_update().clone();

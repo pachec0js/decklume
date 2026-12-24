@@ -30,6 +30,28 @@ const TEXTO_APARELHO: Record<Aparelho['estado'], string> = {
   outro: 'Indisponível',
 };
 
+type MotivoAvisoTeclado = 'sem_sessao_grafica' | 'portal_negado';
+
+const AVISO_TECLADO: Record<MotivoAvisoTeclado, { titulo: string; mensagem: string }> = {
+  sem_sessao_grafica: {
+    titulo: 'Atalhos de teclado indisponíveis',
+    mensagem:
+      'O Decklume foi aberto fora da sessão gráfica (por exemplo, por tmux, ssh ou serviço). Feche e abra pelo terminal da área de trabalho para usar atalhos de teclado.',
+  },
+  portal_negado: {
+    titulo: 'Permissão de teclado negada',
+    mensagem:
+      'O sistema negou a permissão para enviar atalhos de teclado. Ao tentar novamente, aceite o diálogo de permissão do sistema (ou revise as permissões de controle remoto nas configurações).',
+  },
+};
+
+function interpretarAvisoTeclado(motivo: string | null): MotivoAvisoTeclado | null {
+  if (motivo === 'sem_sessao_grafica' || motivo === 'portal_negado') {
+    return motivo;
+  }
+  return null;
+}
+
 const textoDoErro = (erro: unknown) =>
   typeof erro === 'string' ? erro : 'Algo deu errado. Tente de novo.';
 
@@ -52,6 +74,7 @@ export function App() {
   const [avisoUsb, setAvisoUsb] = useState<string | null>(null);
   const [erroWifi, setErroWifi] = useState<string | null>(null);
   const [erroPareamento, setErroPareamento] = useState<string | null>(null);
+  const [avisoTeclado, setAvisoTeclado] = useState<MotivoAvisoTeclado | null>(null);
   const proximoToque = useRef(0);
 
   const atualizarRedes = useCallback(async () => {
@@ -65,6 +88,11 @@ export function App() {
   const atualizarPareados = useCallback(async () => {
     const lista = await api.listarAparelhos();
     setPareados(lista);
+  }, []);
+
+  const atualizarUsb = useCallback(async () => {
+    const lista = await api.listarUsb();
+    setAparelhos(lista);
   }, []);
 
   useEffect(() => {
@@ -92,6 +120,14 @@ export function App() {
       if (!ativo) return;
       atualizarPareados().catch((erro: unknown) => ativo && setErroPareamento(textoDoErro(erro)));
     });
+    const pararUsbAlterado = api.aoAlterarUsb(() => {
+      if (!ativo) return;
+      atualizarUsb().catch((erro: unknown) => ativo && setErroUsb(textoDoErro(erro)));
+    });
+    const pararFalhaTeclado = api.aoFalharTeclado((motivo) => {
+      if (!ativo) return;
+      setAvisoTeclado(interpretarAvisoTeclado(motivo));
+    });
 
     const falhar = (erro: unknown) => {
       if (ativo) setErroGeral(textoDoErro(erro));
@@ -100,22 +136,27 @@ export function App() {
     pararPedido.catch(falhar);
     pararEncerramento.catch(falhar);
     pararAparelhoPareado.catch(falhar);
+    pararUsbAlterado.catch(falhar);
+    pararFalhaTeclado.catch(falhar);
 
-    api.estado().then((valor) => ativo && setEstado(valor), falhar);
+    api.estado().then((valor) => {
+      if (!ativo) return;
+      setEstado(valor);
+      setAvisoTeclado((atual) => atual ?? interpretarAvisoTeclado(valor.ultimoMotivoFalhaTeclado));
+    }, falhar);
     atualizarRedes().catch((erro: unknown) => ativo && setErroWifi(textoDoErro(erro)));
     atualizarPareados().catch((erro: unknown) => ativo && setErroPareamento(textoDoErro(erro)));
-    api.listarUsb().then(
-      (lista) => ativo && setAparelhos(lista),
-      (erro: unknown) => ativo && setErroUsb(textoDoErro(erro)),
-    );
+    atualizarUsb().catch((erro: unknown) => ativo && setErroUsb(textoDoErro(erro)));
     return () => {
       ativo = false;
       pararToque.then((cancelar) => cancelar()).catch(() => undefined);
       pararPedido.then((cancelar) => cancelar()).catch(() => undefined);
       pararEncerramento.then((cancelar) => cancelar()).catch(() => undefined);
       pararAparelhoPareado.then((cancelar) => cancelar()).catch(() => undefined);
+      pararUsbAlterado.then((cancelar) => cancelar()).catch(() => undefined);
+      pararFalhaTeclado.then((cancelar) => cancelar()).catch(() => undefined);
     };
-  }, [atualizarPareados, atualizarRedes]);
+  }, [atualizarPareados, atualizarRedes, atualizarUsb]);
 
   const dadosConvite = conviteAtivo?.dados ?? null;
 
@@ -207,6 +248,21 @@ export function App() {
       </header>
       {estado?.erroLocal && <p role="alert">{estado.erroLocal}</p>}
       {erroGeral && <p role="alert">{erroGeral}</p>}
+      {avisoTeclado !== null && (
+        <section className="aviso-teclado" role="alert" data-testid="aviso-teclado">
+          <div className="aviso-teclado-texto">
+            <strong>{AVISO_TECLADO[avisoTeclado].titulo}</strong>
+            <p>{AVISO_TECLADO[avisoTeclado].mensagem}</p>
+          </div>
+          <button
+            type="button"
+            className="discreto"
+            onClick={() => setAvisoTeclado(null)}
+          >
+            Entendi
+          </button>
+        </section>
+      )}
 
       {pedidoPendente && (
         <section
@@ -239,7 +295,7 @@ export function App() {
         </section>
       )}
 
-      <EditorLayout />
+      <EditorLayout ehWayland={estado?.ehWayland ?? false} />
 
       <div className="colunas">
         <section aria-labelledby="titulo-usb">
@@ -250,35 +306,44 @@ export function App() {
               <li key={aparelho.serial}>
                 <div>
                   <strong>{aparelho.modelo ?? aparelho.serial}</strong>
-                  <small>{TEXTO_APARELHO[aparelho.estado]}</small>
+                  <small>
+                    {aparelho.estado === 'pronto' && aparelho.conectado
+                      ? 'Conectado: painel aberto no celular'
+                      : TEXTO_APARELHO[aparelho.estado]}
+                  </small>
                 </div>
                 {aparelho.estado === 'pronto' && (
                   <div className="acoes">
-                    <button
-                      type="button"
-                      disabled={ocupado || semServidor}
-                      onClick={() =>
-                        usb(async () => {
-                          await api.conectarUsb(aparelho.serial);
-                          setAvisoUsb('Painel aberto no celular.');
-                        })
-                      }
-                    >
-                      Conectar
-                    </button>
-                    <button
-                      type="button"
-                      className="discreto"
-                      disabled={ocupado}
-                      onClick={() =>
-                        usb(async () => {
-                          await api.desconectarUsb(aparelho.serial);
-                          setAvisoUsb('Cabo liberado.');
-                        })
-                      }
-                    >
-                      Desconectar
-                    </button>
+                    {aparelho.conectado ? (
+                      <button
+                        type="button"
+                        className="discreto"
+                        disabled={ocupado}
+                        onClick={() =>
+                          usb(async () => {
+                            await api.desconectarUsb(aparelho.serial);
+                            await atualizarUsb();
+                            setAvisoUsb('Cabo liberado.');
+                          })
+                        }
+                      >
+                        Desconectar
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={ocupado || semServidor}
+                        onClick={() =>
+                          usb(async () => {
+                            await api.conectarUsb(aparelho.serial);
+                            await atualizarUsb();
+                            setAvisoUsb('Painel aberto no celular.');
+                          })
+                        }
+                      >
+                        Conectar
+                      </button>
+                    )}
                   </div>
                 )}
               </li>

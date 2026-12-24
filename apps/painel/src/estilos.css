@@ -80,7 +80,8 @@ input {
   color: #fde047;
 }
 
-.indicador-sem_conexao {
+.indicador-sem_conexao,
+.indicador-desconectado_pelo_pc {
   background-color: rgba(248, 113, 113, 0.16);
   border-color: rgba(248, 113, 113, 0.45);
   color: #fca5a5;
@@ -222,6 +223,24 @@ input {
   color: #04141f;
 }
 
+.cartao-desconectado {
+  align-self: center;
+  width: min(100%, 24rem);
+  background-color: #111827;
+  border: 1px solid #334155;
+  border-radius: 1.25rem;
+  padding: 1.35rem;
+  text-align: center;
+}
+
+.texto-desconectado {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #f8fafc;
+}
+
 .cartao-pareamento {
   align-self: center;
   width: min(100%, 22rem);
@@ -320,6 +339,64 @@ input {
 
 .aviso-sistema {
   color: #cbd5e1;
+}
+
+.cobertura-inicio {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background-color: rgba(11, 15, 23, 0.92);
+  color: #f8fafc;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.cobertura-inicio-conteudo {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: center;
+}
+
+.cobertura-inicio-titulo {
+  font-size: 1.5rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+
+.cobertura-inicio-subtitulo {
+  font-size: 0.95rem;
+  color: #cbd5e1;
+}
+
+.aviso-ios {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid #334155;
+  background-color: #111827;
+  color: #cbd5e1;
+  font-size: 0.85rem;
+  line-height: 1.3;
+}
+
+.botao-fechar-aviso {
+  flex: 0 0 auto;
+  border: 1px solid #334155;
+  border-radius: 0.5rem;
+  background-color: transparent;
+  color: #e2e8f0;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.25rem 0.45rem;
+  cursor: pointer;
 }
 
 .rodape {

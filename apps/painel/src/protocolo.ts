@@ -8,7 +8,8 @@ export type CodigoErroProtocolo =
   | 'pareamento_limite'
   | 'nao_autorizado'
   | 'nao_autenticado'
-  | 'mensagem_rejeitada';
+  | 'mensagem_rejeitada'
+  | 'desconectado_pelo_pc';
 
 const CODIGOS_ERRO_VALIDOS = new Set<string>([
   'mensagem_invalida',
@@ -19,13 +20,20 @@ const CODIGOS_ERRO_VALIDOS = new Set<string>([
   'nao_autorizado',
   'nao_autenticado',
   'mensagem_rejeitada',
+  'desconectado_pelo_pc',
 ]);
 
-export type CodigoErroAcao = 'botao_desconhecido' | 'acao_falhou';
+export type CodigoErroAcao =
+  | 'botao_desconhecido'
+  | 'acao_falhou'
+  | 'atalho_indisponivel'
+  | 'ocupado';
 
 const CODIGOS_ERRO_ACAO_VALIDOS = new Set<string>([
   'botao_desconhecido',
   'acao_falhou',
+  'atalho_indisponivel',
+  'ocupado',
 ]);
 
 export interface GradePainel {

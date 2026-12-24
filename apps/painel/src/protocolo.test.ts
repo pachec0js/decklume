@@ -153,6 +153,32 @@ describe('protocolo e criptografia do painel', () => {
     });
     expect(
       interpretarMensagemServidor({
+        tipo: 'resultado',
+        seq: 4,
+        ok: false,
+        erro: 'atalho_indisponivel',
+      }),
+    ).toEqual({
+      tipo: 'resultado',
+      seq: 4,
+      ok: false,
+      erro: 'atalho_indisponivel',
+    });
+    expect(
+      interpretarMensagemServidor({
+        tipo: 'resultado',
+        seq: 5,
+        ok: false,
+        erro: 'ocupado',
+      }),
+    ).toEqual({
+      tipo: 'resultado',
+      seq: 5,
+      ok: false,
+      erro: 'ocupado',
+    });
+    expect(
+      interpretarMensagemServidor({
         tipo: 'layout',
         revisao: 2,
         grade: { linhas: 3, colunas: 5 },
@@ -197,6 +223,12 @@ describe('protocolo e criptografia do painel', () => {
     ).toEqual({
       tipo: 'erro',
       codigo: 'nao_autorizado',
+    });
+    expect(
+      interpretarMensagemServidor({ tipo: 'erro', codigo: 'desconectado_pelo_pc' }),
+    ).toEqual({
+      tipo: 'erro',
+      codigo: 'desconectado_pelo_pc',
     });
 
     expect(interpretarMensagemServidor(null)).toBeNull();

@@ -20,33 +20,47 @@ vi.mock('./api', () => ({
     obterLayout: vi.fn(),
     salvarLayout: vi.fn(),
     testarBotao: vi.fn(),
+    iniciarCapturaTeclado: vi.fn(),
+    pararCapturaTeclado: vi.fn(),
     aoTocar: vi.fn(),
     aoPedirPareamento: vi.fn(),
     aoEncerrarPedidoPareamento: vi.fn(),
     aoParearAparelho: vi.fn(),
+    aoAlterarUsb: vi.fn(),
+    aoFalharTeclado: vi.fn(),
   },
 }));
 
 const falsa = vi.mocked(api);
-const ativo: Estado = { localAtivo: true, erroLocal: null, urlWifi: null };
+const ativo: Estado = {
+  localAtivo: true,
+  erroLocal: null,
+  urlWifi: null,
+  ehWayland: false,
+  ultimoMotivoFalhaTeclado: null,
+};
 const cancelar = vi.fn();
 const cancelarPedido = vi.fn();
 const cancelarEncerramento = vi.fn();
 const cancelarPareado = vi.fn();
+const cancelarUsb = vi.fn();
+const cancelarFalhaTeclado = vi.fn();
 
 beforeEach(() => {
   vi.resetAllMocks();
   falsa.estado.mockResolvedValue(ativo);
   falsa.listarRedes.mockResolvedValue([{ nome: 'wlan0', ip: '192.168.0.5' }]);
   falsa.listarUsb.mockResolvedValue([
-    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto' },
-    { serial: 'DEF', modelo: null, estado: 'nao_autorizado' },
+    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto', conectado: false },
+    { serial: 'DEF', modelo: null, estado: 'nao_autorizado', conectado: false },
   ]);
   falsa.listarAparelhos.mockResolvedValue([]);
   falsa.aoTocar.mockResolvedValue(cancelar);
   falsa.aoPedirPareamento.mockResolvedValue(cancelarPedido);
   falsa.aoEncerrarPedidoPareamento.mockResolvedValue(cancelarEncerramento);
   falsa.aoParearAparelho.mockResolvedValue(cancelarPareado);
+  falsa.aoAlterarUsb.mockResolvedValue(cancelarUsb);
+  falsa.aoFalharTeclado.mockResolvedValue(cancelarFalhaTeclado);
   falsa.ligarWifi.mockResolvedValue(undefined);
   falsa.desligarWifi.mockResolvedValue(undefined);
   falsa.conectarUsb.mockResolvedValue(undefined);
@@ -66,6 +80,8 @@ beforeEach(() => {
   });
   falsa.salvarLayout.mockImplementation(async (layout) => layout);
   falsa.testarBotao.mockResolvedValue(undefined);
+  falsa.iniciarCapturaTeclado.mockResolvedValue(undefined);
+  falsa.pararCapturaTeclado.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -80,16 +96,53 @@ const abrir = async () => {
 };
 const botao = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
 
-it('conecta e desconecta o celular pronto e orienta o não autorizado', async () => {
+it('conecta e desconecta o celular pronto mostrando só o botão adequado e orienta o não autorizado', async () => {
   await abrir();
   expect(screen.getByText('Autorize a depuração USB na tela do celular')).toBeTruthy();
   expect(screen.getAllByRole('button', { name: 'Conectar' })).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: 'Desconectar' })).toBeNull();
+
+  falsa.listarUsb.mockResolvedValue([
+    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto', conectado: true },
+    { serial: 'DEF', modelo: null, estado: 'nao_autorizado', conectado: false },
+  ]);
   fireEvent.click(botao('Conectar'));
   await screen.findByText('Painel aberto no celular.');
   expect(falsa.conectarUsb).toHaveBeenCalledWith('ABC');
+  expect(screen.getByText('Conectado: painel aberto no celular')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Conectar' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Desconectar' })).toBeTruthy();
+
+  falsa.listarUsb.mockResolvedValue([
+    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto', conectado: false },
+    { serial: 'DEF', modelo: null, estado: 'nao_autorizado', conectado: false },
+  ]);
   fireEvent.click(botao('Desconectar'));
   await screen.findByText('Cabo liberado.');
   expect(falsa.desconectarUsb).toHaveBeenCalledWith('ABC');
+  expect(screen.getByRole('button', { name: 'Conectar' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Desconectar' })).toBeNull();
+});
+
+it('atualiza lista USB automaticamente ao receber evento usb_alterado', async () => {
+  falsa.listarUsb.mockResolvedValue([
+    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto', conectado: true },
+  ]);
+  await abrir();
+  expect(screen.getByText('Conectado: painel aberto no celular')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Desconectar' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Conectar' })).toBeNull();
+
+  falsa.listarUsb.mockResolvedValue([
+    { serial: 'ABC', modelo: 'SM A155M', estado: 'pronto', conectado: false },
+  ]);
+  const aoAlterarUsb = falsa.aoAlterarUsb.mock.calls[0]![0];
+  act(() => {
+    aoAlterarUsb();
+  });
+  await screen.findByText('Pronto para conectar');
+  expect(screen.getByRole('button', { name: 'Conectar' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Desconectar' })).toBeNull();
 });
 
 it('desabilita os botões durante a operação e mostra o erro do USB', async () => {
@@ -99,7 +152,6 @@ it('desabilita os botões durante a operação e mostra o erro do USB', async ()
   fireEvent.click(botao('Conectar'));
   for (const nome of [
     'Conectar',
-    'Desconectar',
     'Procurar celulares',
     'Ligar Wi-Fi',
     'Gerar convite de pareamento',
@@ -129,6 +181,8 @@ it('mostra a porta ocupada e impede a conexão USB e pareamento', async () => {
     localAtivo: false,
     erroLocal: 'A porta 47800 já está em uso.',
     urlWifi: null,
+    ehWayland: false,
+    ultimoMotivoFalhaTeclado: null,
   });
   await abrir();
   expect(screen.getByText('Servidor parado')).toBeTruthy();
@@ -272,4 +326,69 @@ it('lista os toques mais recentes e cancela todas as escutas ao fechar', async (
   expect(cancelarPedido).toHaveBeenCalledOnce();
   expect(cancelarEncerramento).toHaveBeenCalledOnce();
   expect(cancelarPareado).toHaveBeenCalledOnce();
+  expect(cancelarUsb).toHaveBeenCalledOnce();
+  expect(cancelarFalhaTeclado).toHaveBeenCalledOnce();
+});
+
+it('exibe aviso não modal para sem_sessao_grafica e portal_negado e esconde ao clicar em Entendi', async () => {
+  await abrir();
+  expect(screen.queryByTestId('aviso-teclado')).toBeNull();
+
+  const aoFalharTeclado = falsa.aoFalharTeclado.mock.calls[0]![0];
+  act(() => {
+    aoFalharTeclado('sem_sessao_grafica');
+  });
+
+  const avisoSemSessao = screen.getByTestId('aviso-teclado');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(avisoSemSessao.textContent).toContain('Atalhos de teclado indisponíveis');
+  expect(avisoSemSessao.textContent).toContain('terminal da área de trabalho');
+
+  fireEvent.click(botao('Entendi'));
+  expect(screen.queryByTestId('aviso-teclado')).toBeNull();
+
+  // Novo evento do mesmo motivo volta a mostrar o aviso.
+  act(() => {
+    aoFalharTeclado('sem_sessao_grafica');
+  });
+  expect(screen.getByTestId('aviso-teclado')).toBeTruthy();
+
+  // Outro motivo não exibe aviso; null limpa.
+  act(() => {
+    aoFalharTeclado('enigo_falhou');
+  });
+  expect(screen.queryByTestId('aviso-teclado')).toBeNull();
+
+  act(() => {
+    aoFalharTeclado('portal_negado');
+  });
+  expect(screen.getByTestId('aviso-teclado').textContent).toContain(
+    'Permissão de teclado negada',
+  );
+  act(() => {
+    aoFalharTeclado(null);
+  });
+  expect(screen.queryByTestId('aviso-teclado')).toBeNull();
+});
+
+it('carrega portal_negado do estado inicial e não reabre após Entendi ao atualizar estado', async () => {
+  falsa.estado.mockResolvedValue({
+    ...ativo,
+    ultimoMotivoFalhaTeclado: 'portal_negado',
+  });
+  await abrir();
+
+  const aviso = await screen.findByTestId('aviso-teclado');
+  expect(aviso.textContent).toContain('Permissão de teclado negada');
+  expect(screen.queryByRole('dialog')).toBeNull();
+
+  fireEvent.click(botao('Entendi'));
+  expect(screen.queryByTestId('aviso-teclado')).toBeNull();
+
+  // Ação que recarrega api.estado() não deve reabrir o aviso já dispensado.
+  fireEvent.click(botao('Procurar celulares'));
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(screen.queryByTestId('aviso-teclado')).toBeNull();
 });

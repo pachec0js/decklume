@@ -1,8 +1,9 @@
 //! Servidor HTTP e WebSocket baseado em Axum e Tower HTTP.
 
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -19,13 +20,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tower_http::services::ServeDir;
 
-use crate::acoes::ExecutorAcoes;
+use crate::acoes::{ErroAcao, ExecutorAcoes};
 use crate::config::{ConfigServidor, ErroConfiguracao};
 use crate::layout::{GerenciadorLayout, LayoutPublico};
 use crate::limitador::LimitadorTaxa;
 use crate::pareamento::{
-    ControleAcesso, DecisaoPareamento, RegistroSessaoAtiva, ResultadoInicioPareamento,
-    TentativaPareamento,
+    ControleAcesso, DecisaoPareamento, MotivoEncerramentoSessao, RegistroSessaoAtiva,
+    ResultadoInicioPareamento, TentativaPareamento,
 };
 use crate::protocolo::{
     CodigoErroAcao, CodigoErroProtocolo, EventoPainel, MensagemCliente, MensagemServidor,
@@ -68,6 +69,161 @@ pub enum ErroServidor {
     Execucao(#[source] std::io::Error),
 }
 
+struct ConexoesServidorInterno {
+    nao_autenticadas: HashMap<u64, oneshot::Sender<()>>,
+    sessoes_autenticadas: Vec<u64>,
+    proximo_id_conexao: u64,
+}
+
+struct ConexoesServidor {
+    interno: StdMutex<ConexoesServidorInterno>,
+    sessoes_watch: Arc<watch::Sender<Vec<u64>>>,
+}
+
+impl ConexoesServidor {
+    fn novo() -> Arc<Self> {
+        Arc::new(Self {
+            interno: StdMutex::new(ConexoesServidorInterno {
+                nao_autenticadas: HashMap::new(),
+                sessoes_autenticadas: Vec::new(),
+                proximo_id_conexao: 1,
+            }),
+            sessoes_watch: Arc::new(watch::Sender::new(Vec::new())),
+        })
+    }
+
+    fn registrar_pre_auth(self: &Arc<Self>) -> ConexaoPreAuth {
+        let mut interno = self
+            .interno
+            .lock()
+            .expect("mutex de conexões do servidor não envenenado");
+        let id_conexao = interno.proximo_id_conexao;
+        interno.proximo_id_conexao = interno.proximo_id_conexao.wrapping_add(1);
+        let (tx, rx) = oneshot::channel();
+        interno.nao_autenticadas.insert(id_conexao, tx);
+        ConexaoPreAuth {
+            guarda: GuardaPreAuth {
+                conexoes: Arc::clone(self),
+                id_conexao,
+                ativo: true,
+            },
+            sinal_rx: rx,
+        }
+    }
+
+    fn promover_para_autenticada(
+        self: &Arc<Self>,
+        guarda_pre_auth: &mut GuardaPreAuth,
+        id_sessao: u64,
+    ) -> Option<GuardaSessaoServidor> {
+        let mut interno = self
+            .interno
+            .lock()
+            .expect("mutex de conexões do servidor não envenenado");
+        let presente = interno
+            .nao_autenticadas
+            .remove(&guarda_pre_auth.id_conexao)
+            .is_some();
+        guarda_pre_auth.ativo = false;
+        if !presente {
+            return None;
+        }
+        if !interno.sessoes_autenticadas.contains(&id_sessao) {
+            interno.sessoes_autenticadas.push(id_sessao);
+        }
+        self.sessoes_watch
+            .send_replace(interno.sessoes_autenticadas.clone());
+        Some(GuardaSessaoServidor {
+            conexoes: Arc::clone(self),
+            id_sessao,
+        })
+    }
+}
+
+struct GuardaPreAuth {
+    conexoes: Arc<ConexoesServidor>,
+    id_conexao: u64,
+    ativo: bool,
+}
+
+impl Drop for GuardaPreAuth {
+    fn drop(&mut self) {
+        if self.ativo {
+            let mut interno = self
+                .conexoes
+                .interno
+                .lock()
+                .expect("mutex de conexões do servidor não envenenado");
+            interno.nao_autenticadas.remove(&self.id_conexao);
+        }
+    }
+}
+
+struct ConexaoPreAuth {
+    guarda: GuardaPreAuth,
+    sinal_rx: oneshot::Receiver<()>,
+}
+
+/// Handle clonável para consultar e desconectar sessões abertas neste servidor específico.
+#[derive(Clone)]
+pub struct ControleSessoesServidor {
+    conexoes: Arc<ConexoesServidor>,
+}
+
+impl ControleSessoesServidor {
+    /// Retorna um snapshot dos IDs das sessões autenticadas ativas neste servidor.
+    pub fn sessoes_ativas(&self) -> Vec<u64> {
+        self.conexoes
+            .interno
+            .lock()
+            .expect("mutex de conexões do servidor não envenenado")
+            .sessoes_autenticadas
+            .clone()
+    }
+
+    /// Fecha todas as conexões não autenticadas deste servidor e encerra todas as sessões
+    /// autenticadas cujos IDs não estejam em `preservar`, sem remover aparelhos pareados.
+    ///
+    /// Retorna `(sessoes_autenticadas_sinalizadas, conexoes_pre_auth_sinalizadas)`.
+    pub fn desconectar_exceto(
+        &self,
+        acesso: &ControleAcesso,
+        preservar: &HashSet<u64>,
+    ) -> (usize, usize) {
+        let (pre_auth_txs, ids_encerrar) = {
+            let mut interno = self
+                .conexoes
+                .interno
+                .lock()
+                .expect("mutex de conexões do servidor não envenenado");
+            let pre_auth_txs: Vec<oneshot::Sender<()>> =
+                interno.nao_autenticadas.drain().map(|(_, tx)| tx).collect();
+            let ids_encerrar: Vec<u64> = interno
+                .sessoes_autenticadas
+                .iter()
+                .copied()
+                .filter(|id| !preservar.contains(id))
+                .collect();
+            (pre_auth_txs, ids_encerrar)
+        };
+
+        let mut qtd_pre_auth = 0_usize;
+        for tx in pre_auth_txs {
+            if tx.send(()).is_ok() {
+                qtd_pre_auth += 1;
+            }
+        }
+
+        let qtd_sessoes = if ids_encerrar.is_empty() {
+            0
+        } else {
+            acesso.encerrar_sessoes(&ids_encerrar, MotivoEncerramentoSessao::DesconectadoPeloPc)
+        };
+
+        (qtd_sessoes, qtd_pre_auth)
+    }
+}
+
 #[derive(Clone)]
 struct EstadoServidor {
     config: Arc<ConfigServidor>,
@@ -78,6 +234,7 @@ struct EstadoServidor {
     executor: Arc<dyn ExecutorAcoes>,
     semaforo_ws: Arc<Semaphore>,
     encerramento: Arc<watch::Sender<bool>>,
+    conexoes: Arc<ConexoesServidor>,
 }
 
 #[derive(Serialize)]
@@ -93,6 +250,7 @@ pub struct ServidorVinculado {
     config: ConfigServidor,
     router: Router,
     encerramento: Arc<watch::Sender<bool>>,
+    conexoes: Arc<ConexoesServidor>,
 }
 
 impl ServidorVinculado {
@@ -104,6 +262,18 @@ impl ServidorVinculado {
     /// Configuração efetiva (já com a porta real quando vinculada com porta 0).
     pub fn config(&self) -> &ConfigServidor {
         &self.config
+    }
+
+    /// Canal reativo com os identificadores das sessões autenticadas ativas neste servidor.
+    pub fn assinante_sessoes(&self) -> watch::Receiver<Vec<u64>> {
+        self.conexoes.sessoes_watch.subscribe()
+    }
+
+    /// Handle para consultar e desconectar sessões abertas neste servidor.
+    pub fn controle_sessoes(&self) -> ControleSessoesServidor {
+        ControleSessoesServidor {
+            conexoes: Arc::clone(&self.conexoes),
+        }
     }
 
     /// Executa o servidor até que o futuro `sinal` finalize.
@@ -152,6 +322,7 @@ pub fn criar_router(
         layout,
         executor,
         Arc::new(watch::Sender::new(false)),
+        ConexoesServidor::novo(),
     )
 }
 
@@ -162,6 +333,7 @@ fn criar_router_com_encerramento(
     layout: Arc<GerenciadorLayout>,
     executor: Arc<dyn ExecutorAcoes>,
     encerramento: Arc<watch::Sender<bool>>,
+    conexoes: Arc<ConexoesServidor>,
 ) -> Router {
     let csp_texto = config.cabecalho_csp();
     let csp = HeaderValue::from_str(&csp_texto)
@@ -176,6 +348,7 @@ fn criar_router_com_encerramento(
         executor,
         semaforo_ws: Arc::new(Semaphore::new(LIMITE_CONEXOES_WS)),
         encerramento,
+        conexoes,
     };
 
     let arquivos = ServeDir::new(&estado.config.painel_dir);
@@ -214,6 +387,7 @@ pub async fn vincular_servidor(
     config.porta = endereco_local.port();
 
     let encerramento = Arc::new(watch::Sender::new(false));
+    let conexoes = ConexoesServidor::novo();
     let router = criar_router_com_encerramento(
         config.clone(),
         emissor,
@@ -221,6 +395,7 @@ pub async fn vincular_servidor(
         layout,
         executor,
         encerramento.clone(),
+        Arc::clone(&conexoes),
     );
 
     Ok(ServidorVinculado {
@@ -229,6 +404,7 @@ pub async fn vincular_servidor(
         config,
         router,
         encerramento,
+        conexoes,
     })
 }
 
@@ -296,21 +472,24 @@ async fn rota_ws(
             .into_response();
     };
 
+    let pre_auth = estado.conexoes.registrar_pre_auth();
+
     ws.max_message_size(TAMANHO_MAXIMO_MENSAGEM)
         .max_frame_size(TAMANHO_MAXIMO_MENSAGEM)
-        .on_upgrade(move |socket| tratar_websocket(socket, estado, permissao))
+        .on_upgrade(move |socket| tratar_websocket(socket, estado, permissao, pre_auth))
 }
 
 async fn tratar_websocket(
     mut socket: WebSocket,
     estado: EstadoServidor,
     _permissao: OwnedSemaphorePermit,
+    pre_auth: ConexaoPreAuth,
 ) {
     let mut encerrado = estado.encerramento.subscribe();
     tokio::select! {
         biased;
         () = aguardar_encerramento(&mut encerrado) => {}
-        () = atender_mensagens(&mut socket, &estado) => return,
+        () = atender_mensagens(&mut socket, &estado, pre_auth) => return,
     }
 
     fechar_com_motivo(&mut socket, 1001, "servidor_encerrado").await;
@@ -342,12 +521,34 @@ impl Drop for GuardaPedido<'_> {
     }
 }
 
+struct GuardaSessaoServidor {
+    conexoes: Arc<ConexoesServidor>,
+    id_sessao: u64,
+}
+
+impl Drop for GuardaSessaoServidor {
+    fn drop(&mut self) {
+        let mut interno = self
+            .conexoes
+            .interno
+            .lock()
+            .expect("mutex de conexões do servidor não envenenado");
+        interno
+            .sessoes_autenticadas
+            .retain(|id| *id != self.id_sessao);
+        self.conexoes
+            .sessoes_watch
+            .send_replace(interno.sessoes_autenticadas.clone());
+    }
+}
+
 enum EstadoSessaoWs {
-    NaoAutenticado,
+    NaoAutenticado(ConexaoPreAuth),
     Autenticado {
         sessao: SessaoAutenticada,
         _registro: RegistroSessaoAtiva,
-        revogacao_rx: oneshot::Receiver<()>,
+        _guarda_servidor: GuardaSessaoServidor,
+        encerramento_rx: oneshot::Receiver<MotivoEncerramentoSessao>,
         layout_rx: watch::Receiver<LayoutPublico>,
     },
 }
@@ -357,7 +558,44 @@ enum AcaoMensagem {
     Encerrar,
 }
 
-async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
+async fn enviar_aviso_encerramento_e_fechar(
+    socket: &mut WebSocket,
+    motivo: MotivoEncerramentoSessao,
+) {
+    match motivo {
+        MotivoEncerramentoSessao::AparelhoRevogado => {
+            let _ = enviar_com_prazo(
+                socket,
+                &MensagemServidor::Erro {
+                    codigo: CodigoErroProtocolo::NaoAutorizado,
+                },
+            )
+            .await;
+            fechar_com_motivo(socket, 1008, "aparelho_revogado").await;
+        }
+        MotivoEncerramentoSessao::DesconectadoPeloPc => {
+            let _ = enviar_com_prazo(
+                socket,
+                &MensagemServidor::Erro {
+                    codigo: CodigoErroProtocolo::DesconectadoPeloPc,
+                },
+            )
+            .await;
+            fechar_com_motivo(socket, 1000, "desconectado_pelo_pc").await;
+        }
+    }
+}
+
+async fn atender_mensagens(
+    socket: &mut WebSocket,
+    estado: &EstadoServidor,
+    mut pre_auth: ConexaoPreAuth,
+) {
+    if pre_auth.sinal_rx.try_recv().is_ok() {
+        fechar_com_motivo(socket, 1001, "conexao_encerrada").await;
+        return;
+    }
+
     let Ok(desafio) = gerar_desafio() else {
         tracing::error!("falha ao gerar desafio aleatório");
         fechar_com_motivo(socket, 1011, "erro_interno").await;
@@ -373,7 +611,7 @@ async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
     }
 
     let mut limitador = LimitadorTaxa::padrao();
-    let mut sessao_ws = EstadoSessaoWs::NaoAutenticado;
+    let mut sessao_ws = EstadoSessaoWs::NaoAutenticado(pre_auth);
     let prazo_auth = tokio::time::sleep(estado.acesso.prazo_autenticacao());
     tokio::pin!(prazo_auth);
 
@@ -381,20 +619,15 @@ async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
         match &mut sessao_ws {
             EstadoSessaoWs::Autenticado {
                 sessao,
-                revogacao_rx,
+                encerramento_rx,
                 layout_rx,
                 ..
             } => {
                 let mensagem = tokio::select! {
                     biased;
-                    _ = revogacao_rx => {
-                        let _ = enviar_com_prazo(
-                            socket,
-                            &MensagemServidor::Erro {
-                                codigo: CodigoErroProtocolo::NaoAutorizado,
-                            },
-                        ).await;
-                        fechar_com_motivo(socket, 1008, "aparelho_revogado").await;
+                    motivo = encerramento_rx => {
+                        let motivo = motivo.unwrap_or(MotivoEncerramentoSessao::AparelhoRevogado);
+                        enviar_aviso_encerramento_e_fechar(socket, motivo).await;
                         return;
                     }
                     alteracao = layout_rx.changed() => {
@@ -422,9 +655,13 @@ async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
                     AcaoMensagem::Encerrar => return,
                 }
             }
-            EstadoSessaoWs::NaoAutenticado => {
+            EstadoSessaoWs::NaoAutenticado(pre_auth) => {
                 let resultado = tokio::select! {
                     biased;
+                    _ = &mut pre_auth.sinal_rx => {
+                        fechar_com_motivo(socket, 1001, "conexao_encerrada").await;
+                        return;
+                    }
                     () = &mut prazo_auth => {
                         fechar_com_motivo(socket, 1008, "prazo_autenticacao").await;
                         return;
@@ -445,6 +682,7 @@ async fn atender_mensagens(socket: &mut WebSocket, estado: &EstadoServidor) {
                     estado,
                     &desafio,
                     &mut limitador,
+                    pre_auth,
                     mensagem,
                 )
                 .await
@@ -500,6 +738,7 @@ async fn tratar_mensagem_nao_autenticada(
     estado: &EstadoServidor,
     desafio: &str,
     limitador: &mut LimitadorTaxa,
+    pre_auth: &mut ConexaoPreAuth,
     mensagem: Message,
 ) -> ResultadoPreAuth {
     let texto = match mensagem {
@@ -555,9 +794,25 @@ async fn tratar_mensagem_nao_autenticada(
                 .acesso
                 .autenticar_e_registrar(&aparelho_id, desafio, &prova)
             {
-                Some((sessao, registro, revogacao_rx)) => {
+                Some((sessao, registro, mut encerramento_rx)) => {
+                    let Some(guarda_servidor) = estado
+                        .conexoes
+                        .promover_para_autenticada(&mut pre_auth.guarda, registro.id_sessao())
+                    else {
+                        drop(registro);
+                        fechar_com_motivo(socket, 1001, "conexao_encerrada").await;
+                        return ResultadoPreAuth::Encerrar;
+                    };
+                    if let Ok(motivo) = encerramento_rx.try_recv() {
+                        enviar_aviso_encerramento_e_fechar(socket, motivo).await;
+                        return ResultadoPreAuth::Encerrar;
+                    }
                     let mut layout_rx = estado.layout.assinar();
                     if !enviar(socket, &MensagemServidor::Autenticado).await {
+                        return ResultadoPreAuth::Encerrar;
+                    }
+                    if let Ok(motivo) = encerramento_rx.try_recv() {
+                        enviar_aviso_encerramento_e_fechar(socket, motivo).await;
                         return ResultadoPreAuth::Encerrar;
                     }
                     let inicial = layout_rx.borrow_and_update().clone();
@@ -567,7 +822,8 @@ async fn tratar_mensagem_nao_autenticada(
                     ResultadoPreAuth::Autenticado(EstadoSessaoWs::Autenticado {
                         sessao,
                         _registro: registro,
-                        revogacao_rx,
+                        _guarda_servidor: guarda_servidor,
+                        encerramento_rx,
                         layout_rx,
                     })
                 }
@@ -698,6 +954,15 @@ async fn tratar_mensagem_nao_autenticada(
                     let decisao = loop {
                         tokio::select! {
                             biased;
+                            _ = &mut pre_auth.sinal_rx => {
+                                guarda.desarmar();
+                                estado.acesso.expirar_ou_cancelar_pedido(&pedido_id);
+                                let _ = estado.emissor.try_send(EventoPainel::PedidoPareamentoEncerrado {
+                                    pedido_id: pedido_id.clone(),
+                                });
+                                fechar_com_motivo(socket, 1001, "conexao_encerrada").await;
+                                return ResultadoPreAuth::Encerrar;
+                            }
                             res = &mut decisao_rx => {
                                 guarda.desarmar();
                                 break res.unwrap_or(DecisaoPareamento::Recusado);
@@ -880,10 +1145,15 @@ async fn executar_pressionar(
         },
         Ok(Err(erro)) => {
             tracing::warn!(botao_id = %botao.id, tipo_acao, ?erro, "falha ao executar ação do botão");
+            let codigo = match erro {
+                ErroAcao::AtalhoIndisponivel => CodigoErroAcao::AtalhoIndisponivel,
+                ErroAcao::Ocupado => CodigoErroAcao::Ocupado,
+                _ => CodigoErroAcao::AcaoFalhou,
+            };
             MensagemServidor::Resultado {
                 seq,
                 ok: false,
-                erro: Some(CodigoErroAcao::AcaoFalhou),
+                erro: Some(codigo),
             }
         }
         Err(_) => {

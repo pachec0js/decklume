@@ -82,7 +82,7 @@ O painel aciona coisas no PC, então este é o ponto mais sensível.
 1. **O celular nunca envia comandos.** Envia só o ID de um botão; o que ele faz está na configuração do PC. Criar ou editar ações só é possível na janela do PC.
 2. **Programas sem shell:** executável e argumentos separados, sem `sh -c` nem `cmd /c`. Sites aceitam só `http` e `https`.
 3. **Pareamento:** segredo aleatório de uso único, válido por 2 minutos. Vai no fragmento `#` da URL do QR, que não é enviado na requisição HTTP. Há também um código digitável de 12 caracteres, porque o app da Tela de Início do iPhone pode não compartilhar dados com o Safari. O PC pede confirmação. **Exceção USB (Fabio, 09/12/2026):** ao clicar em Conectar no PC, o app cria um convite USB de uso único e abre o navegador do celular por `adb` já com `#p=<segredo>`; esse convite pareia sem código e sem confirmação, com o nome do modelo lido por `adb`. A porta do cabo também é alcançável por outros apps do celular, por isso a conexão USB em si não dá confiança: só o segredo dá.
-4. **Sessão:** cada aparelho tem sua chave. Desafio-resposta HMAC-SHA256 ao conectar, e cada mensagem leva contador e HMAC contra repetição. No celular usa `@noble/hashes`, porque WebCrypto também exige contexto seguro.
+4. **Sessão:** cada aparelho tem sua chave. Desafio-resposta HMAC-SHA256 ao conectar, e cada mensagem leva contador e HMAC contra repetição. No celular usa `@noble/hashes`, porque WebCrypto também exige contexto seguro. **Desconectar (Fabio, 24/12/2026):** Desconectar no PC remove o `adb reverse` e fecha na hora as sessões daquele celular; ele mostra "Desconectado pelo PC", não tenta reconectar sozinho e continua pareado.
 5. **Origem:** o servidor valida `Host` e `Origin`, contra sites maliciosos e DNS rebinding.
 6. **Limites:** tamanho de mensagem, taxa de toques e tentativas de pareamento.
 7. **Dados:** chaves em arquivo separado, legível só pelo usuário. Sem telemetria, conta ou nuvem.
@@ -119,6 +119,8 @@ GitHub Actions compila e testa em Ubuntu e Windows. Releases: `.deb`, AppImage e
 | 4 | Hardware | Valores coerentes com o monitor do sistema; sem painel conectado, a coleta para |
 | 5 | Música | Faixa, capa e controles funcionam com um player em cada sistema |
 | 6 | Acabamento | Bandeja, início com o sistema, instaladores, README com GIF e CI verde |
+| 7 | Uso de IA (proposta, não aprovada) | Ver seção 12 |
+| 8 | Aprovação de IA pelo celular (proposta, não aprovada) | Ver seção 12 |
 
 Na fatia 1 o toque só registra um evento: nenhuma ação é executada antes do pareamento existir.
 
@@ -136,3 +138,26 @@ Verificado em 08/12/2026: Zorin OS 18.2, Rust 1.99.1, Node 22, pnpm 12 e as bibl
 ## 11. Em aberto
 
 - iPhone e máquina Windows para teste: hoje só há um celular Android. Até lá, esses dois ficam como "não validados em aparelho real".
+
+## 12. Ideias para depois do MVP (propostas de 10/12/2026, ainda não aprovadas)
+
+Referência: github.com/ersinkoc/phonebox (MIT), um Android antigo usado como painel. Nada daqui entra no código antes de formulário.
+
+**Pedido do Fabio: uso de IA em porcentagem (fatia 7).**
+- Um widget mostra quanto da cota de cada IA já foi usado, em %, com barra e horário em que a cota renova.
+- O usuário escolhe nas configurações quais aparecem (ex.: Claude, Codex) e a ordem. Cada fonte é desligada por padrão.
+- **Fonte (decidido 10/12/2026: "igual ao Habblaud", só arquivos locais, nenhum token):**
+  - Claude Code: um tap de statusline (ou mod) grava `{accountId, fetchedAt, five_hour, seven_day}` (utilization em %, `resets_at` em segundos) num arquivo por conta. O Decklume lê esses arquivos; se o Habblaud já gravar em `~/.habblaud/usage/`, reaproveita.
+  - Codex: lê `rate_limits` dos arquivos de sessão em `~/.codex*/sessions`. Nunca lê `auth.json` nem `config.toml`.
+  - Várias contas por ferramenta são aceitas; o usuário escolhe quais mostrar.
+- **Ordem (decidido 10/12/2026):** depois da TAREFA-7 (atalhos), junto dos widgets de hardware.
+- Segurança: caminhos ficam só no PC. O celular recebe apenas nome, % e horário de renovação. Sem rede para fora, exceto se uma fonte exigir e o Fabio aprovar.
+- Atualização: a cada 1 a 5 min, e só com painel conectado (mesma regra do hardware).
+
+**Ideias do phonebox:**
+- Widgets na grade, junto dos botões: um botão ocupa 1 célula; um widget (hardware, música, uso de IA) pode ocupar várias. Isso une as fatias 4, 5 e 7 numa estrutura só.
+- Aprovar permissões de sessões de IA pelo celular (Permitir/Negar do Claude Code, via hook). É sensível: precisa de pareamento e confirmação explícita (fatia 8).
+- Servidor de demonstração: modo do painel com dados falsos, para testar sem celular e sem PC conectado.
+- Trocar de página pelas teclas de volume do celular, quando o navegador permitir.
+
+**Linux (Wayland):** o notebook usa GNOME em Wayland. Atalhos de teclado (TAREFA-7) precisam do portal RemoteDesktop ou de `ydotool`/`uinput`; isso entra na especificação da TAREFA-7. Teste no Windows fica pendente até o Fabio ter máquina (férias, dez/2026).

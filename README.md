@@ -2,7 +2,7 @@
 
 Decklume é um aplicativo open source para Linux e Windows que transforma um celular em painel de controle do PC por meio de uma página web em tela cheia na rede local ou via cabo USB.
 
-> **Estado atual:** conexão, **pareamento autenticado** (Fatias 1 e 2) e **botões com editor e ações de programa, site e pasta** (Fatia 3a) prontos. Atalhos de teclado, monitoramento de hardware e controles de música entram nas próximas fatias.
+> **Estado atual:** conexão, **pareamento autenticado** (Fatias 1 e 2) e **botões com editor e ações de programa, site, pasta e atalho de teclado** (Fatias 3a e 3b) prontos. Monitoramento de hardware e controles de música entram nas próximas fatias.
 
 ## Como rodar
 
@@ -22,6 +22,8 @@ Gere o build antes do `cargo`: o app inclui as páginas prontas.
 2. No celular, ative a **Depuração USB** nas Opções do desenvolvedor e conecte o cabo.
 3. Autorize o PC na tela do celular, clique em **Procurar celulares** e depois em **Conectar**.
 4. O Decklume lê o modelo do aparelho pelo `adb`, cria um convite USB de uso único e abre o navegador já com `#p=...`, pareando automaticamente sem pedir código nem confirmação no PC. Se já estiver pareado, entra autenticado direto.
+5. Enquanto o painel estiver aberto pelo cabo, a janela do PC mostra **Conectado: painel aberto no celular** e apenas o botão **Desconectar**. Ao clicar em **Desconectar**, o Decklume remove o `adb reverse` e encerra imediatamente a sessão daquele celular (ele mostra **"Desconectado pelo PC. Clique em Conectar no Decklume para voltar."**, para de tentar reconectar e continua pareado). Ao clicar em **Conectar** novamente, o painel volta a conectar sem precisar parear de novo. Tirar o cabo ou fechar a conexão do painel também faz voltar a aparecer **Conectar**.
+6. No celular, logo após conectar e autenticar, um único toque na cobertura **Toque para começar** coloca o painel em tela cheia e na horizontal (quando suportado pelo navegador). No iPhone/iPad, o aviso discreto orienta a usar **Compartilhar → Adicionar à Tela de Início**.
 
 ### Celular por Wi-Fi (Android e iPhone)
 
@@ -44,8 +46,26 @@ Gere o build antes do `cargo`: o app inclui as páginas prontas.
    - **Abrir site:** aceita apenas endereços `http://` e `https://` (abertos via `xdg-open` no Linux ou `explorer.exe` no Windows).
    - **Abrir programa:** caminho absoluto do executável e argumentos separados (um por linha), iniciados diretamente sem shell (`sh -c` / `cmd /c` nunca são usados).
    - **Abrir pasta:** caminho absoluto de diretório existente.
+   - **Atalho de teclado:** clique em **Definir atalho** para abrir a janela de configuração e pressione a combinação (ex.: `Ctrl+Alt+T`). No Linux Wayland, o Decklume pede permissão ao sistema para capturar temporariamente o teclado e evitar que o ambiente execute o atalho durante a gravação; a captura é solta automaticamente ao gravar, cancelar, perder o foco ou após 15 segundos. Caso prefira ou o sistema não permita a captura, abra **Montar manualmente** (caixas **Ctrl**, **Alt**, **Shift**, **Super** + lista de teclas com nomes amigáveis). Só é aceita a lista fechada de teclas suportadas (`a`–`z`, `0`–`9`, `F1`–`F24`, `Enter`, `Esc`, `Tab`, `Espaço`, `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, setas e `PrintScreen`). No Windows e no Linux X11 o envio usa `enigo`; no Linux Wayland usa o portal RemoteDesktop somente com teclado (`DeviceType::KEYBOARD`), sem `ydotool`/`xdotool` ou shell.
 3. Clique em **Salvar** para gravar atomicamente em `config.json` (permissões `0700`/`0600` no Unix) e atualizar na hora todos os celulares autenticados, ou em **Testar** para executar a ação diretamente no PC.
-4. O celular recebe apenas ID, rótulo, cor e posição dos botões — nunca caminhos, URLs ou argumentos — e mostra retorno curto (**OK**, **Erro** ou **Indisponível**) no próprio botão tocado.
+4. O celular recebe apenas ID, rótulo, cor e posição dos botões — nunca caminhos, URLs, argumentos ou combinações de atalho — e mostra retorno curto (**OK**, **Erro**, **Ocupado** ou **Indisponível**) no próprio botão tocado.
+
+#### Permissão de teclado no Linux Wayland (GNOME)
+
+O Decklume detecta a sessão Wayland pelas variáveis de ambiente (`WAYLAND_DISPLAY` ou `XDG_SESSION_TYPE=wayland`) e, caso o app tenha sido aberto sem essas variáveis e sem `DISPLAY` (por exemplo, via `tmux` ou serviço do usuário), procura um socket Unix `wayland-0`..`wayland-9` do próprio usuário dentro de `XDG_RUNTIME_DIR` (modo `0700`) e conecta ao D-Bus da sessão (`DBUS_SESSION_BUS_ADDRESS` ou socket `bus` do mesmo usuário em `XDG_RUNTIME_DIR`), sem alterar variáveis de ambiente do processo.
+
+Na primeira vez que um atalho é executado em sessão Wayland, o sistema abre o diálogo de permissão do portal **RemoteDesktop** pedindo autorização para o Decklume controlar apenas o teclado. Quando aceito, o token de restauração é salvo em `~/.config/decklume/portal-teclado.token` (pasta `0700`, arquivo `0600`) para não pedir permissão novamente — e nunca é exibido em logs ou enviado ao celular.
+
+Em caso de falha, o terminal do PC registra o motivo técnico não sensível (sem token nem combinação de teclas) e o celular recebe apenas o código genérico `atalho_indisponivel`, exibindo a mensagem **Atalho indisponível. Veja o aviso na janela do Decklume no PC.** Na janela do PC aparece um aviso não modal com botão **Entendi** para:
+
+- **`sem_sessao_grafica`:** o Decklume foi aberto fora de qualquer sessão gráfica (ex.: `tmux`, `ssh` ou serviço sem `XDG_RUNTIME_DIR`/sockets válidos). Feche e abra o app pelo terminal da área de trabalho.
+- **`portal_negado`:** o sistema negou a permissão para enviar atalhos de teclado. Ao tentar novamente, aceite o diálogo de permissão do sistema (ou revise as permissões de controle remoto nas configurações).
+
+Para revogar a permissão no GNOME:
+
+1. Abra **Configurações → Aplicativos → Decklume** e revogue a permissão de controle remoto/dispositivos (se exibida pelo seu ambiente).
+2. Remova o token salvo localmente (se ainda existir): `~/.config/decklume/portal-teclado.token`.
+3. Na próxima execução de um atalho, o sistema voltará a pedir permissão.
 
 ## Versão portátil para Windows
 

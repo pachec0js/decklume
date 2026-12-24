@@ -9,6 +9,7 @@ publish = false
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 dirs = "7.0.0"
+enigo = "0.6.1"
 getrandom = "0.4.4"
 hmac = "0.13.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -28,3 +29,6 @@ http-body-util = "0.1.5"
 tempfile = "3.27.0"
 tokio-tungstenite = "0.30.0"
 tower = { version = "0.5.3", features = ["util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }

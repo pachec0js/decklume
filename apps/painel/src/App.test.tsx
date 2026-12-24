@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from './App';
+import { App, CHAVE_STORAGE_AVISO_IOS } from './App';
 import { CHAVE_STORAGE_APARELHO } from './credenciais';
 
 const CHAVE_TESTE = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
@@ -182,19 +182,25 @@ function autenticarWs(
 function configurarAmbiente({
   userAgent = 'Mozilla/5.0 (Linux; Android 14; Pixel 8)',
   displayMode = 'browser',
+  standaloneNavigator = false,
   suporteFullscreen = true,
   requestFullscreen = vi.fn().mockResolvedValue(undefined),
+  orientationLock = vi.fn().mockResolvedValue(undefined),
   suporteWakeLock = false,
   requestWakeLock = vi.fn(),
   isSecureContext = true,
+  maxTouchPoints = 0,
 }: {
   userAgent?: string;
   displayMode?: 'browser' | 'standalone' | 'fullscreen';
+  standaloneNavigator?: boolean;
   suporteFullscreen?: boolean;
-  requestFullscreen?: () => Promise<void>;
+  requestFullscreen?: (options?: FullscreenOptions) => Promise<void>;
+  orientationLock?: ((orientation: string) => Promise<void>) | undefined;
   suporteWakeLock?: boolean;
   requestWakeLock?: () => Promise<WakeLockSentinel>;
   isSecureContext?: boolean;
+  maxTouchPoints?: number;
 } = {}) {
   Object.defineProperty(window, 'isSecureContext', {
     configurable: true,
@@ -204,6 +210,16 @@ function configurarAmbiente({
   Object.defineProperty(navigator, 'userAgent', {
     configurable: true,
     value: userAgent,
+  });
+
+  Object.defineProperty(navigator, 'maxTouchPoints', {
+    configurable: true,
+    value: maxTouchPoints,
+  });
+
+  Object.defineProperty(navigator, 'standalone', {
+    configurable: true,
+    value: standaloneNavigator ? true : undefined,
   });
 
   Object.defineProperty(window, 'matchMedia', {
@@ -230,6 +246,14 @@ function configurarAmbiente({
   Object.defineProperty(document.documentElement, 'requestFullscreen', {
     configurable: true,
     value: suporteFullscreen ? requestFullscreen : undefined,
+  });
+
+  Object.defineProperty(window, 'screen', {
+    configurable: true,
+    value: {
+      orientation:
+        orientationLock !== undefined ? { lock: orientationLock } : undefined,
+    },
   });
 
   Object.defineProperty(navigator, 'wakeLock', {
@@ -916,32 +940,419 @@ describe('Painel Decklume', () => {
     ).toBeTruthy();
   });
 
-  it('mostra instrução no iPhone apenas fora do modo standalone', () => {
+  it('mostra cobertura após autenticado, entra em tela cheia e deitado nessa ordem sem enviar pressionar e volta ao sair', async () => {
+    const ordem: string[] = [];
+    const requestFullscreen = vi.fn().mockImplementation(async () => {
+      ordem.push('requestFullscreen');
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        writable: true,
+        value: document.documentElement,
+      });
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+    const orientationLock = vi.fn().mockImplementation(async () => {
+      ordem.push('orientation.lock');
+    });
+
+    configurarAmbiente({ requestFullscreen, orientationLock });
+    configurarCredencialSalva();
+
+    render(<App />);
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+
+    const ws = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws);
+    });
+
+    const cobertura = screen.getByTestId('cobertura-inicio');
+    expect(cobertura.textContent).toContain('Toque para começar');
+    const enviadosAntes = ws.enviados.length;
+
+    await act(async () => {
+      fireEvent.pointerUp(cobertura);
+    });
+
+    expect(requestFullscreen).toHaveBeenCalledWith({ navigationUI: 'hide' });
+    expect(orientationLock).toHaveBeenCalledWith('landscape');
+    expect(ordem).toEqual(['requestFullscreen', 'orientation.lock']);
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+    expect(ws.enviados).toHaveLength(enviadosAntes);
+
+    // Sair da tela cheia faz a cobertura voltar sem desconectar.
+    act(() => {
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        writable: true,
+        value: null,
+      });
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+
+    expect(screen.getByTestId('cobertura-inicio')).toBeTruthy();
+    expect(ws.fechado).toBe(false);
+    expect(screen.getByTestId('status-conexao').textContent).toBe('Conectado');
+  });
+
+  it('falha em requestFullscreen ou orientation.lock não impede a outra nem trava o painel', async () => {
+    const requestFullscreenFalha = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('bloqueado'));
+    const orientationLockOk = vi.fn().mockResolvedValueOnce(undefined);
+
+    configurarAmbiente({
+      requestFullscreen: requestFullscreenFalha,
+      orientationLock: orientationLockOk,
+    });
+    configurarCredencialSalva();
+
+    render(<App />);
+    const ws1 = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws1);
+    });
+
+    await act(async () => {
+      fireEvent.pointerUp(screen.getByTestId('cobertura-inicio'));
+    });
+
+    expect(requestFullscreenFalha).toHaveBeenCalledTimes(1);
+    expect(orientationLockOk).toHaveBeenCalledWith('landscape');
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Docs' }));
+    expect(ws1.enviados).toHaveLength(2);
+
+    cleanup();
+
+    const requestFullscreenOk = vi.fn().mockResolvedValueOnce(undefined);
+    const orientationLockFalha = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('nao suportado'));
+
+    configurarAmbiente({
+      requestFullscreen: requestFullscreenOk,
+      orientationLock: orientationLockFalha,
+    });
+    configurarCredencialSalva();
+
+    render(<App />);
+    const ws2 = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
+    act(() => {
+      autenticarWs(ws2);
+    });
+
+    await act(async () => {
+      fireEvent.pointerUp(screen.getByTestId('cobertura-inicio'));
+    });
+
+    expect(requestFullscreenOk).toHaveBeenCalledTimes(1);
+    expect(orientationLockFalha).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Docs' }));
+    expect(ws2.enviados).toHaveLength(2);
+  });
+
+  it('no iOS simulado fecha a cobertura sem requestFullscreen e mostra aviso dispensável lembrado no localStorage', async () => {
+    const requestFullscreen = vi.fn().mockResolvedValue(undefined);
+    const orientationLock = vi.fn().mockResolvedValue(undefined);
     configurarAmbiente({
       userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
       displayMode: 'browser',
       suporteFullscreen: false,
+      requestFullscreen,
+      orientationLock,
     });
+    configurarCredencialSalva();
+
     render(<App />);
+    const ws = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws);
+    });
+
     expect(
       screen.getByText(
-        'Toque em Compartilhar e depois em Adicionar à Tela de Início',
+        'Para tela cheia no iPhone: Compartilhar → Adicionar à Tela de Início',
       ),
     ).toBeTruthy();
 
+    const enviadosAntes = ws.enviados.length;
+    await act(async () => {
+      fireEvent.pointerUp(screen.getByTestId('cobertura-inicio'));
+    });
+
+    expect(requestFullscreen).not.toHaveBeenCalled();
+    expect(orientationLock).not.toHaveBeenCalled();
+    expect(ws.enviados).toHaveLength(enviadosAntes);
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+
+    // Fechar o aviso grava no localStorage e permanece fechado ao remontar.
+    fireEvent.click(screen.getByRole('button', { name: 'Fechar aviso' }));
+    expect(window.localStorage.getItem(CHAVE_STORAGE_AVISO_IOS)).toBe('1');
+    expect(
+      screen.queryByText(
+        'Para tela cheia no iPhone: Compartilhar → Adicionar à Tela de Início',
+      ),
+    ).toBeNull();
+
     cleanup();
 
+    render(<App />);
+    expect(
+      screen.queryByText(
+        'Para tela cheia no iPhone: Compartilhar → Adicionar à Tela de Início',
+      ),
+    ).toBeNull();
+  });
+
+  it('em modo standalone (display-mode ou navigator.standalone) não mostra cobertura nem aviso iOS', () => {
     configurarAmbiente({
       userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
       displayMode: 'standalone',
       suporteFullscreen: false,
     });
+    configurarCredencialSalva();
+
     render(<App />);
+    const ws1 = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws1);
+    });
+
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
     expect(
       screen.queryByText(
-        'Toque em Compartilhar e depois em Adicionar à Tela de Início',
+        'Para tela cheia no iPhone: Compartilhar → Adicionar à Tela de Início',
       ),
     ).toBeNull();
     expect(screen.getByText('Diagnóstico')).toBeTruthy();
+
+    cleanup();
+
+    configurarAmbiente({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+      displayMode: 'browser',
+      standaloneNavigator: true,
+      suporteFullscreen: false,
+    });
+    configurarCredencialSalva();
+
+    render(<App />);
+    const ws2 = WebSocketFalso.instancias[WebSocketFalso.instancias.length - 1]!;
+    act(() => {
+      autenticarWs(ws2);
+    });
+
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+    expect(
+      screen.queryByText(
+        'Para tela cheia no iPhone: Compartilhar → Adicionar à Tela de Início',
+      ),
+    ).toBeNull();
+  });
+
+  it('mostra orientação clara quando recebe resultado atalho_indisponivel e limpa após sucesso', () => {
+    configurarCredencialSalva();
+    render(<App />);
+    const ws = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws);
+    });
+
+    const botaoDocs = screen.getByRole('button', { name: 'Docs' });
+    fireEvent.click(botaoDocs);
+    act(() => {
+      ws.simularMensagem({
+        tipo: 'resultado',
+        seq: 1,
+        ok: false,
+        erro: 'atalho_indisponivel',
+      });
+    });
+
+    expect(screen.getByTestId('retorno-btn-docs').textContent).toBe('Indisponível');
+    expect(
+      screen.getByText(
+        'Atalho indisponível. Veja o aviso na janela do Decklume no PC.',
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(botaoDocs);
+    act(() => {
+      ws.simularMensagem({
+        tipo: 'resultado',
+        seq: 2,
+        ok: true,
+      });
+    });
+
+    expect(
+      screen.queryByText(
+        'Atalho indisponível. Veja o aviso na janela do Decklume no PC.',
+      ),
+    ).toBeNull();
+  });
+
+  it('trata desconectado_pelo_pc mantendo credencial, sem reconectar, sem cobertura mesmo em tela cheia e reconecta via hashchange', () => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, '', '/#p=segredo_inicial_123456');
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+    replaceSpy.mockClear();
+
+    render(<App />);
+
+    expect(window.location.hash).toBe('');
+    const ws1 = WebSocketFalso.instancias[0]!;
+    act(() => {
+      ws1.simularAbertura();
+      ws1.simularMensagem({
+        tipo: 'ola',
+        versaoProtocolo: 2,
+        desafio: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      });
+      ws1.simularMensagem({
+        tipo: 'pareado',
+        aparelhoId: APARELHO_ID_TESTE,
+        chave: CHAVE_TESTE,
+      });
+      ws1.simularMensagem({ tipo: 'autenticado' });
+      ws1.simularMensagem(LAYOUT_PADRAO_TESTE);
+    });
+
+    // Entra em tela cheia e registra um retorno curto no botão.
+    act(() => {
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        writable: true,
+        value: document.documentElement,
+      });
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Docs' }));
+    act(() => {
+      ws1.simularMensagem({ tipo: 'resultado', seq: 1, ok: true });
+    });
+    expect(screen.getByTestId('retorno-btn-docs').textContent).toBe('OK');
+
+    // Recebe desconectado_pelo_pc do PC.
+    act(() => {
+      ws1.simularMensagem({ tipo: 'erro', codigo: 'desconectado_pelo_pc' });
+      vi.advanceTimersByTime(0);
+    });
+
+    const aviso = screen.getByTestId('aviso-desconectado-pc');
+    expect(aviso.textContent).toBe(
+      'Desconectado pelo PC. Clique em Conectar no Decklume para voltar.',
+    );
+    expect(aviso.getAttribute('style')).toBeNull();
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+    expect(screen.queryByTestId('grade-painel')).toBeNull();
+    expect(screen.queryByTestId('retorno-btn-docs')).toBeNull();
+    expect(screen.getByTestId('status-conexao').textContent).toBe('Desconectado');
+    // Credencial continua salva.
+    expect(
+      JSON.parse(window.localStorage.getItem(CHAVE_STORAGE_APARELHO)!),
+    ).toEqual({
+      aparelhoId: APARELHO_ID_TESTE,
+      chave: CHAVE_TESTE,
+    });
+
+    // Mesmo após mais de 15 s, não tenta reconectar sozinho.
+    act(() => {
+      vi.advanceTimersByTime(30000);
+    });
+    expect(WebSocketFalso.instancias).toHaveLength(1);
+
+    // hashchange sem #p= não faz nada.
+    act(() => {
+      window.history.replaceState(null, '', '/#outro=1');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(WebSocketFalso.instancias).toHaveLength(1);
+    expect(screen.getByTestId('aviso-desconectado-pc')).toBeTruthy();
+
+    // Ciclo 1 de reconexão via Conectar no PC (hashchange com #p=).
+    replaceSpy.mockClear();
+    act(() => {
+      window.history.replaceState(null, '', '/#p=novo_segredo_usb_123456');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(replaceSpy).toHaveBeenCalledWith(null, '', '/');
+    expect(window.location.hash).toBe('');
+    expect(WebSocketFalso.instancias).toHaveLength(2);
+    expect(screen.queryByTestId('aviso-desconectado-pc')).toBeNull();
+
+    const ws2 = WebSocketFalso.instancias[1]!;
+    act(() => {
+      ws2.simularAbertura();
+      ws2.simularMensagem({
+        tipo: 'ola',
+        versaoProtocolo: 2,
+        desafio: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      });
+    });
+    expect(JSON.parse(ws2.enviados[0]!)).toMatchObject({
+      tipo: 'autenticar',
+      aparelhoId: APARELHO_ID_TESTE,
+    });
+    act(() => {
+      ws2.simularMensagem({ tipo: 'autenticado' });
+      ws2.simularMensagem(LAYOUT_PADRAO_TESTE);
+    });
+    expect(screen.getByTestId('status-conexao').textContent).toBe('Conectado');
+
+    // Ciclo 2: desconectar de novo e voltar via hashchange.
+    act(() => {
+      ws2.simularMensagem({ tipo: 'erro', codigo: 'desconectado_pelo_pc' });
+      vi.advanceTimersByTime(0);
+    });
+    expect(screen.getByTestId('aviso-desconectado-pc')).toBeTruthy();
+    act(() => {
+      window.history.replaceState(null, '', '/#p=outro_segredo_usb_654321');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(WebSocketFalso.instancias).toHaveLength(3);
+    const ws3 = WebSocketFalso.instancias[2]!;
+    act(() => {
+      autenticarWs(ws3);
+    });
+    expect(screen.getByTestId('status-conexao').textContent).toBe('Conectado');
+  });
+
+  it('sem cobertura sobre o aviso desconectado_pelo_pc mesmo fora de tela cheia', () => {
+    vi.useFakeTimers();
+    configurarCredencialSalva();
+    render(<App />);
+    const ws = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws);
+    });
+    expect(screen.getByTestId('cobertura-inicio')).toBeTruthy();
+
+    act(() => {
+      ws.simularMensagem({ tipo: 'erro', codigo: 'desconectado_pelo_pc' });
+      vi.advanceTimersByTime(0);
+    });
+    expect(screen.getByTestId('aviso-desconectado-pc')).toBeTruthy();
+    expect(screen.queryByTestId('cobertura-inicio')).toBeNull();
+  });
+
+  it('queda comum sem desconectado_pelo_pc continua exibindo Sem conexão e reconectando sozinha', () => {
+    vi.useFakeTimers();
+    configurarCredencialSalva();
+    render(<App />);
+    const ws = WebSocketFalso.instancias[0]!;
+    act(() => {
+      autenticarWs(ws);
+      ws.close();
+      vi.advanceTimersByTime(0);
+    });
+    expect(screen.getByTestId('status-conexao').textContent).toBe('Sem conexão');
+    expect(screen.queryByTestId('aviso-desconectado-pc')).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(WebSocketFalso.instancias).toHaveLength(2);
   });
 });

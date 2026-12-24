@@ -1,4 +1,11 @@
-import type { AcaoBotao, ConfigLayout, ErroComandoLayout, Grade } from './api';
+import type {
+  AcaoBotao,
+  ConfigLayout,
+  ErroComandoLayout,
+  Grade,
+  ModificadorTecla,
+  TeclaAtalho,
+} from './api';
 
 export const MIN_LINHAS = 1;
 export const MAX_LINHAS = 6;
@@ -12,6 +19,181 @@ export const MAX_CARACTERES_URL = 2048;
 
 export type TipoAcao = AcaoBotao['tipo'];
 
+export const ORDEM_MODIFICADORES: readonly ModificadorTecla[] = [
+  'ctrl',
+  'alt',
+  'shift',
+  'super',
+] as const;
+
+export const OPCOES_MODIFICADOR: readonly { valor: ModificadorTecla; rotulo: string }[] = [
+  { valor: 'ctrl', rotulo: 'Ctrl' },
+  { valor: 'alt', rotulo: 'Alt' },
+  { valor: 'shift', rotulo: 'Shift' },
+  { valor: 'super', rotulo: 'Super' },
+] as const;
+
+const LISTA_TECLAS_ATALHO: readonly TeclaAtalho[] = [
+  'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+  'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+  'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
+  'f13', 'f14', 'f15', 'f16', 'f17', 'f18', 'f19', 'f20', 'f21', 'f22', 'f23', 'f24',
+  'enter', 'esc', 'tab', 'espaco', 'backspace', 'delete', 'insert',
+  'home', 'end', 'pageup', 'pagedown', 'cima', 'baixo', 'esquerda', 'direita',
+  'printscreen',
+] as const;
+
+export const TECLAS_ATALHO_VALIDAS: ReadonlySet<string> = new Set<TeclaAtalho>(
+  LISTA_TECLAS_ATALHO,
+);
+
+const TECLAS_MODIFICADORAS_DOM = new Set([
+  'Control',
+  'Shift',
+  'Alt',
+  'Meta',
+  'OS',
+  'Super',
+  'AltGraph',
+]);
+
+const ROTULO_MODIFICADOR: Record<ModificadorTecla, string> = {
+  ctrl: 'Ctrl',
+  alt: 'Alt',
+  shift: 'Shift',
+  super: 'Super',
+};
+
+const ROTULO_TECLA: Partial<Record<TeclaAtalho, string>> = {
+  enter: 'Enter',
+  esc: 'Esc',
+  tab: 'Tab',
+  espaco: 'Espaço',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  insert: 'Insert',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pagedown: 'PageDown',
+  cima: 'Seta para cima',
+  baixo: 'Seta para baixo',
+  esquerda: 'Seta para esquerda',
+  direita: 'Seta para direita',
+  printscreen: 'PrintScreen',
+};
+
+export function rotuloTeclaAtalho(tecla: TeclaAtalho): string {
+  return ROTULO_TECLA[tecla] ?? tecla.toUpperCase();
+}
+
+export const OPCOES_TECLA_ATALHO: readonly { valor: TeclaAtalho; rotulo: string }[] =
+  LISTA_TECLAS_ATALHO.map((valor) => ({
+    valor,
+    rotulo: rotuloTeclaAtalho(valor),
+  }));
+
+const MAPA_TECLA_DOM: Record<string, TeclaAtalho> = {
+  Enter: 'enter',
+  Escape: 'esc',
+  Tab: 'tab',
+  ' ': 'espaco',
+  Spacebar: 'espaco',
+  Backspace: 'backspace',
+  Delete: 'delete',
+  Del: 'delete',
+  Insert: 'insert',
+  Home: 'home',
+  End: 'end',
+  PageUp: 'pageup',
+  PageDown: 'pagedown',
+  ArrowUp: 'cima',
+  ArrowDown: 'baixo',
+  ArrowLeft: 'esquerda',
+  ArrowRight: 'direita',
+  PrintScreen: 'printscreen',
+};
+
+export function ordenarModificadores(modificadores: readonly ModificadorTecla[]): ModificadorTecla[] {
+  const unicos = new Set(modificadores);
+  return ORDEM_MODIFICADORES.filter((mod) => unicos.has(mod));
+}
+
+export function formatarAtalho(
+  modificadores: readonly ModificadorTecla[],
+  tecla: TeclaAtalho | null,
+): string {
+  if (tecla === null) {
+    return '';
+  }
+  const partes = ordenarModificadores(modificadores).map((mod) => ROTULO_MODIFICADOR[mod]);
+  partes.push(rotuloTeclaAtalho(tecla));
+  return partes.join(' + ');
+}
+
+export type ResultadoCapturaTecla =
+  | { tipo: 'modificador_sozinho' }
+  | { tipo: 'valido'; modificadores: ModificadorTecla[]; tecla: TeclaAtalho }
+  | { tipo: 'invalido'; mensagem: string };
+
+export function capturarEventoTeclado(
+  evento: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey'>,
+): ResultadoCapturaTecla {
+  if (TECLAS_MODIFICADORAS_DOM.has(evento.key)) {
+    return { tipo: 'modificador_sozinho' };
+  }
+
+  const modificadores: ModificadorTecla[] = [];
+  if (evento.ctrlKey) modificadores.push('ctrl');
+  if (evento.altKey) modificadores.push('alt');
+  if (evento.shiftKey) modificadores.push('shift');
+  if (evento.metaKey) modificadores.push('super');
+
+  const tecla = mapearTeclaEvento(evento.key, evento.code, modificadores.length > 0);
+  if (tecla === null) {
+    return { tipo: 'invalido', mensagem: 'Tecla não suportada para atalho.' };
+  }
+
+  return {
+    tipo: 'valido',
+    modificadores: ordenarModificadores(modificadores),
+    tecla,
+  };
+}
+
+function mapearTeclaEvento(
+  key: string,
+  code: string,
+  temModificador: boolean,
+): TeclaAtalho | null {
+  const especial = MAPA_TECLA_DOM[key];
+  if (especial !== undefined) {
+    return especial;
+  }
+
+  const lower = key.toLowerCase();
+  if (/^[a-z]$/.test(lower) || /^[0-9]$/.test(lower) || /^f([1-9]|1[0-9]|2[0-4])$/.test(lower)) {
+    return lower as TeclaAtalho;
+  }
+
+  // Fallbacks seguros por `code` (ex.: Shift+1 produz '!' em vez de '1').
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3).toLowerCase() as TeclaAtalho;
+  }
+  if (temModificador && /^Digit[0-9]$/.test(code)) {
+    return code.slice(5) as TeclaAtalho;
+  }
+  if (code === 'Space') {
+    return 'espaco';
+  }
+  if (code === 'PrintScreen') {
+    return 'printscreen';
+  }
+
+  return null;
+}
+
 export interface RascunhoBotao {
   rotulo: string;
   cor: string;
@@ -19,10 +201,12 @@ export interface RascunhoBotao {
   caminho: string;
   argumentosTexto: string;
   url: string;
+  modificadores: ModificadorTecla[];
+  tecla: TeclaAtalho | null;
 }
 
 export type ErrosFormularioBotao = Partial<
-  Record<'rotulo' | 'cor' | 'caminho' | 'argumentos' | 'url' | 'geral', string>
+  Record<'rotulo' | 'cor' | 'caminho' | 'argumentos' | 'url' | 'atalho' | 'geral', string>
 >;
 
 export function textoImprimivelValido(texto: string, maxChars: number): boolean {
@@ -124,6 +308,19 @@ export function validarFormularioBotao(
       erros.url = erroUrl;
     } else {
       acao = { tipo: 'site', url: rascunho.url };
+    }
+  } else if (rascunho.tipo === 'atalho') {
+    const unicos = new Set(rascunho.modificadores);
+    if (unicos.size !== rascunho.modificadores.length) {
+      erros.atalho = 'O atalho não pode repetir modificadores.';
+    } else if (rascunho.tecla === null || !TECLAS_ATALHO_VALIDAS.has(rascunho.tecla)) {
+      erros.atalho = 'Grave uma combinação de teclas válida.';
+    } else {
+      acao = {
+        tipo: 'atalho',
+        modificadores: ordenarModificadores(rascunho.modificadores),
+        tecla: rascunho.tecla,
+      };
     }
   } else {
     if (!caminhoAbsolutoValido(rascunho.caminho)) {

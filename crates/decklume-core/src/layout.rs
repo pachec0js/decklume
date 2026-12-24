@@ -57,9 +57,137 @@ impl Default for Grade {
     }
 }
 
+/// Modificador de tecla em ordem canônica (`ctrl`, `alt`, `shift`, `super`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModificadorTecla {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+/// Lista fechada de teclas permitidas em atalhos de teclado (nunca texto livre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TeclaAtalho {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    #[serde(rename = "0")]
+    D0,
+    #[serde(rename = "1")]
+    D1,
+    #[serde(rename = "2")]
+    D2,
+    #[serde(rename = "3")]
+    D3,
+    #[serde(rename = "4")]
+    D4,
+    #[serde(rename = "5")]
+    D5,
+    #[serde(rename = "6")]
+    D6,
+    #[serde(rename = "7")]
+    D7,
+    #[serde(rename = "8")]
+    D8,
+    #[serde(rename = "9")]
+    D9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    Enter,
+    Esc,
+    Tab,
+    Espaco,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Cima,
+    Baixo,
+    Esquerda,
+    Direita,
+    PrintScreen,
+}
+
+/// Combinação de teclas com modificadores em ordem canônica e tecla obrigatória.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Atalho {
+    #[serde(default)]
+    pub modificadores: Vec<ModificadorTecla>,
+    pub tecla: TeclaAtalho,
+}
+
+impl Atalho {
+    /// Constrói um `Atalho` com os modificadores já ordenados na ordem canônica.
+    pub fn de_partes(modificadores: &[ModificadorTecla], tecla: TeclaAtalho) -> Self {
+        let mut ordenados = modificadores.to_vec();
+        ordenados.sort_unstable();
+        Self {
+            modificadores: ordenados,
+            tecla,
+        }
+    }
+
+    /// Retorna os modificadores ordenados na ordem canônica (`ctrl`, `alt`, `shift`, `super`).
+    pub fn modificadores_canonicos(&self) -> Vec<ModificadorTecla> {
+        let mut ordenados = self.modificadores.clone();
+        ordenados.sort_unstable();
+        ordenados
+    }
+}
+
 /// Ação executada no PC quando o botão correspondente é acionado.
-///
-/// Nota: o tipo `atalho` será adicionado na próxima fatia.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tipo", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AcaoBotao {
@@ -74,6 +202,11 @@ pub enum AcaoBotao {
     Pasta {
         caminho: String,
     },
+    Atalho {
+        #[serde(default)]
+        modificadores: Vec<ModificadorTecla>,
+        tecla: TeclaAtalho,
+    },
 }
 
 impl AcaoBotao {
@@ -83,6 +216,7 @@ impl AcaoBotao {
             Self::Programa { .. } => "programa",
             Self::Site { .. } => "site",
             Self::Pasta { .. } => "pasta",
+            Self::Atalho { .. } => "atalho",
         }
     }
 }
@@ -352,6 +486,23 @@ pub fn validar_argumentos_programa(argumentos: &[String]) -> Result<(), ErroVali
     Ok(())
 }
 
+/// Valida que os modificadores do atalho não contêm repetições.
+pub fn validar_atalho(
+    modificadores: &[ModificadorTecla],
+    _tecla: TeclaAtalho,
+) -> Result<(), ErroValidacaoLayout> {
+    let mut vistos = HashSet::with_capacity(modificadores.len());
+    for modificador in modificadores {
+        if !vistos.insert(*modificador) {
+            return Err(ErroValidacaoLayout::novo(
+                "atalho",
+                "O atalho não pode repetir modificadores.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Função pura que valida toda a estrutura do `ConfigLayout`.
 pub fn validar_config(config: &ConfigLayout) -> Result<(), ErroValidacaoLayout> {
     if !(MIN_LINHAS_GRADE..=MAX_LINHAS_GRADE).contains(&config.grade.linhas) {
@@ -448,8 +599,24 @@ fn validar_acao(acao: &AcaoBotao) -> Result<(), ErroValidacaoLayout> {
         AcaoBotao::Pasta { caminho } => {
             validar_caminho_absoluto(caminho)?;
         }
+        AcaoBotao::Atalho {
+            modificadores,
+            tecla,
+        } => {
+            validar_atalho(modificadores, *tecla)?;
+        }
     }
     Ok(())
+}
+
+fn ordenar_modificadores_canonicos(config: &mut ConfigLayout) {
+    for pagina in &mut config.paginas {
+        for botao in &mut pagina.botoes {
+            if let AcaoBotao::Atalho { modificadores, .. } = &mut botao.acao {
+                modificadores.sort_unstable();
+            }
+        }
+    }
 }
 
 struct EstadoLayout {
@@ -534,6 +701,7 @@ impl GerenciadorLayout {
 
         preencher_ids_ausentes(&mut nova)?;
         validar_config(&nova)?;
+        ordenar_modificadores_canonicos(&mut nova);
 
         let arquivo = ArquivoConfigJson {
             versao: VERSAO_ARQUIVO_CONFIG,
@@ -557,11 +725,12 @@ fn interpretar_arquivo_config(conteudo: &str) -> Option<ConfigLayout> {
     if arquivo.versao != VERSAO_ARQUIVO_CONFIG {
         return None;
     }
-    let config = ConfigLayout {
+    let mut config = ConfigLayout {
         grade: arquivo.grade,
         paginas: arquivo.paginas,
     };
     validar_config(&config).ok()?;
+    ordenar_modificadores_canonicos(&mut config);
     Some(config)
 }
 
@@ -1101,5 +1270,179 @@ mod tests {
         assert!(json.contains("b_site"));
         assert!(json.contains("Única"));
         assert!(json.contains("#0ea5e9"));
+    }
+
+    #[test]
+    fn validacao_atalho_recusa_repetidos_desconhecidos_tecla_invalida_ausente_e_extra() {
+        // Modificador repetido recusado na validação pura.
+        let mut b_dup = botao_valido("b1", 0, 0);
+        b_dup.acao = AcaoBotao::Atalho {
+            modificadores: vec![ModificadorTecla::Ctrl, ModificadorTecla::Ctrl],
+            tecla: TeclaAtalho::M,
+        };
+        assert_eq!(
+            validar_config(&config_com_um_botao(b_dup))
+                .unwrap_err()
+                .campo,
+            "atalho"
+        );
+
+        // JSONs inválidos recusados pelo serde (deny_unknown_fields + enum fechado).
+        let invalidos = [
+            r#"{"tipo":"atalho","modificadores":["ctrl"],"tecla":"invalida"}"#,
+            r#"{"tipo":"atalho","modificadores":["ctrl"],"tecla":"ç"}"#,
+            r#"{"tipo":"atalho","modificadores":["ctrl"]}"#,
+            r#"{"tipo":"atalho","modificadores":["meta"],"tecla":"m"}"#,
+            r#"{"tipo":"atalho","modificadores":["ctrl"],"tecla":"m","extra":true}"#,
+            r#"{"tipo":"atalho","modificadores":["ctrl"],"tecla":"PageUp"}"#,
+        ];
+        for entrada in invalidos {
+            assert!(
+                serde_json::from_str::<AcaoBotao>(entrada).is_err(),
+                "JSON de atalho deveria ser recusado: {entrada}"
+            );
+        }
+
+        // Teclas especiais e dígitos serializam nos nomes exatos esperados.
+        let casos = [
+            (TeclaAtalho::D0, "0"),
+            (TeclaAtalho::D9, "9"),
+            (TeclaAtalho::F1, "f1"),
+            (TeclaAtalho::F24, "f24"),
+            (TeclaAtalho::Espaco, "espaco"),
+            (TeclaAtalho::PageUp, "pageup"),
+            (TeclaAtalho::PageDown, "pagedown"),
+            (TeclaAtalho::PrintScreen, "printscreen"),
+            (TeclaAtalho::Cima, "cima"),
+            (TeclaAtalho::Direita, "direita"),
+        ];
+        for (tecla, esperado) in casos {
+            let acao = AcaoBotao::Atalho {
+                modificadores: Vec::new(),
+                tecla,
+            };
+            let json = serde_json::to_string(&acao).unwrap();
+            assert_eq!(
+                json,
+                format!(r#"{{"tipo":"atalho","modificadores":[],"tecla":"{esperado}"}}"#)
+            );
+        }
+    }
+
+    #[test]
+    fn salvar_ordena_modificadores_canonicos_aceita_vazio_e_carrega_config_antiga() {
+        let dir = TempDir::new().unwrap();
+        let caminho = dir.path().join("config.json");
+        let gerenciador = GerenciadorLayout::carregar(caminho.clone()).unwrap();
+
+        let cfg = ConfigLayout {
+            grade: Grade {
+                linhas: 2,
+                colunas: 2,
+            },
+            paginas: vec![PaginaConfig {
+                id: "p1".to_owned(),
+                nome: "Atalhos".to_owned(),
+                botoes: vec![
+                    BotaoConfig {
+                        id: "b_todos".to_owned(),
+                        linha: 0,
+                        coluna: 0,
+                        rotulo: "Todos".to_owned(),
+                        cor: "#0ea5e9".to_owned(),
+                        acao: AcaoBotao::Atalho {
+                            modificadores: vec![
+                                ModificadorTecla::Super,
+                                ModificadorTecla::Shift,
+                                ModificadorTecla::Alt,
+                                ModificadorTecla::Ctrl,
+                            ],
+                            tecla: TeclaAtalho::M,
+                        },
+                    },
+                    BotaoConfig {
+                        id: "b_vazio".to_owned(),
+                        linha: 0,
+                        coluna: 1,
+                        rotulo: "Esc".to_owned(),
+                        cor: "#22c55e".to_owned(),
+                        acao: AcaoBotao::Atalho {
+                            modificadores: Vec::new(),
+                            tecla: TeclaAtalho::Esc,
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let salva = gerenciador.salvar(cfg).unwrap();
+        assert_eq!(
+            salva.paginas[0].botoes[0].acao,
+            AcaoBotao::Atalho {
+                modificadores: vec![
+                    ModificadorTecla::Ctrl,
+                    ModificadorTecla::Alt,
+                    ModificadorTecla::Shift,
+                    ModificadorTecla::Super,
+                ],
+                tecla: TeclaAtalho::M,
+            }
+        );
+
+        let conteudo = std::fs::read_to_string(&caminho).unwrap();
+        assert!(conteudo.contains(r#""ctrl""#));
+        assert!(conteudo.contains(r#""super""#));
+        let json_publico = serde_json::to_string(&gerenciador.layout_publico()).unwrap();
+        assert!(!json_publico.contains("acao"));
+        assert!(!json_publico.contains("atalho"));
+        assert!(!json_publico.contains("modificadores"));
+        assert!(!json_publico.contains("tecla"));
+
+        // Config antiga (v1 sem nenhum atalho) continua carregando normalmente.
+        let dir_antiga = TempDir::new().unwrap();
+        let caminho_antigo = dir_antiga.path().join("config.json");
+        let prog = serde_json::to_string(&caminho_abs_teste()).unwrap();
+        let pasta = serde_json::to_string(&pasta_abs_teste()).unwrap();
+        let json_antigo = format!(
+            r##"{{
+                "versao": 1,
+                "grade": {{ "linhas": 2, "colunas": 3 }},
+                "paginas": [
+                    {{
+                        "id": "principal",
+                        "nome": "Principal",
+                        "botoes": [
+                            {{
+                                "id": "b1",
+                                "linha": 0,
+                                "coluna": 0,
+                                "rotulo": "Site",
+                                "cor": "#0ea5e9",
+                                "acao": {{ "tipo": "site", "url": "https://example.com" }}
+                            }},
+                            {{
+                                "id": "b2",
+                                "linha": 0,
+                                "coluna": 1,
+                                "rotulo": "Prog",
+                                "cor": "#22c55e",
+                                "acao": {{ "tipo": "programa", "caminho": {prog}, "argumentos": [] }}
+                            }},
+                            {{
+                                "id": "b3",
+                                "linha": 1,
+                                "coluna": 0,
+                                "rotulo": "Pasta",
+                                "cor": "#f59e0b",
+                                "acao": {{ "tipo": "pasta", "caminho": {pasta} }}
+                            }}
+                        ]
+                    }}
+                ]
+            }}"##
+        );
+        std::fs::write(&caminho_antigo, json_antigo).unwrap();
+        let recarregada = GerenciadorLayout::carregar(caminho_antigo).unwrap();
+        assert_eq!(recarregada.obter().paginas[0].botoes.len(), 3);
     }
 }

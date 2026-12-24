@@ -68,7 +68,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let executor = Arc::new(ExecutorSistema);
+    let executor = Arc::new(ExecutorSistema::padrao());
     let (emissor, mut receptor) = mpsc::channel::<EventoPainel>(64);
 
     let servidor = match vincular_servidor(config, emissor, acesso, layout, executor).await {

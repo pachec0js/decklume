@@ -1,16 +1,20 @@
-//! Execução segura de ações no PC (programa, site e pasta) sem uso de shell.
+//! Execução segura de ações no PC (programa, site, pasta e atalho) sem uso de shell.
 
+use std::fmt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
 use crate::layout::{
-    AcaoBotao, validar_argumentos_programa, validar_caminho_absoluto, validar_url_site,
+    AcaoBotao, Atalho, validar_argumentos_programa, validar_atalho, validar_caminho_absoluto,
+    validar_url_site,
 };
+use crate::teclado::{ErroTeclado, InjetorSistema, InjetorTeclas};
 
-/// Erro genérico de execução de ação (nunca armazena caminhos, URLs ou argumentos).
+/// Erro genérico de execução de ação (nunca armazena caminhos, URLs, argumentos ou atalhos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ErroAcao {
     #[error("Endereço do site inválido.")]
@@ -19,6 +23,12 @@ pub enum ErroAcao {
     CaminhoInvalido,
     #[error("A pasta informada não existe ou não é uma pasta.")]
     PastaInexistente,
+    #[error("Atalho de teclado inválido.")]
+    AtalhoInvalido,
+    #[error("Não foi possível enviar o atalho de teclado neste sistema.")]
+    AtalhoIndisponivel,
+    #[error("Outro atalho já está em andamento.")]
+    Ocupado,
     #[error("Não foi possível iniciar a ação.")]
     FalhaAoIniciar,
 }
@@ -28,9 +38,46 @@ pub trait ExecutorAcoes: Send + Sync {
     fn executar(&self, acao: &AcaoBotao) -> Result<(), ErroAcao>;
 }
 
-/// Executor real usando `std::process::Command` com argumentos separados e sem shell.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ExecutorSistema;
+struct GuardaAtalhoOcupado<'a>(&'a AtomicBool);
+
+impl Drop for GuardaAtalhoOcupado<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Executor real usando `std::process::Command` sem shell e `InjetorTeclas` para atalhos.
+pub struct ExecutorSistema {
+    injetor: Arc<dyn InjetorTeclas>,
+    atalho_em_andamento: AtomicBool,
+}
+
+impl fmt::Debug for ExecutorSistema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecutorSistema").finish_non_exhaustive()
+    }
+}
+
+impl Default for ExecutorSistema {
+    fn default() -> Self {
+        Self::padrao()
+    }
+}
+
+impl ExecutorSistema {
+    /// Cria o executor padrão usando `InjetorSistema` (sem abrir sessão do portal na criação).
+    pub fn padrao() -> Self {
+        Self::com_injetor(Arc::new(InjetorSistema::novo()))
+    }
+
+    /// Cria o executor com um injetor de teclado customizado (útil para testes).
+    pub fn com_injetor(injetor: Arc<dyn InjetorTeclas>) -> Self {
+        Self {
+            injetor,
+            atalho_em_andamento: AtomicBool::new(false),
+        }
+    }
+}
 
 impl ExecutorAcoes for ExecutorSistema {
     fn executar(&self, acao: &AcaoBotao) -> Result<(), ErroAcao> {
@@ -55,6 +102,26 @@ impl ExecutorAcoes for ExecutorSistema {
                     return Err(ErroAcao::PastaInexistente);
                 }
                 abrir_com_sistema(caminho)
+            }
+            AcaoBotao::Atalho {
+                modificadores,
+                tecla,
+            } => {
+                validar_atalho(modificadores, *tecla).map_err(|_| ErroAcao::AtalhoInvalido)?;
+                if self
+                    .atalho_em_andamento
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    return Err(ErroAcao::Ocupado);
+                }
+                let _guarda = GuardaAtalhoOcupado(&self.atalho_em_andamento);
+                let atalho = Atalho::de_partes(modificadores, *tecla);
+                self.injetor.enviar(&atalho).map_err(|erro| match erro {
+                    ErroTeclado::Indisponivel => ErroAcao::AtalhoIndisponivel,
+                    ErroTeclado::Ocupado => ErroAcao::Ocupado,
+                    ErroTeclado::FalhaEnvio => ErroAcao::FalhaAoIniciar,
+                })
             }
         }
     }
@@ -165,7 +232,7 @@ mod tests {
 
     #[test]
     fn executor_sistema_revalida_url_caminho_e_pasta_sem_vazar_detalhes_no_erro() {
-        let exec = ExecutorSistema;
+        let exec = ExecutorSistema::padrao();
 
         let url_ruim = "javascript:alert(1)";
         let err_url = exec
@@ -212,5 +279,61 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_arquivo, ErroAcao::PastaInexistente);
         assert!(!err_arquivo.to_string().contains("arquivo.txt"));
+    }
+
+    #[test]
+    fn executor_sistema_delega_atalho_ao_injetor_e_recusa_concorrencia() {
+        use std::sync::Barrier;
+
+        use crate::layout::{ModificadorTecla, TeclaAtalho};
+        use crate::teclado::InjetorFalso;
+
+        let injetor = Arc::new(InjetorFalso::novo());
+        let exec = ExecutorSistema::com_injetor(Arc::clone(&injetor) as Arc<dyn InjetorTeclas>);
+
+        let acao = AcaoBotao::Atalho {
+            modificadores: vec![ModificadorTecla::Shift, ModificadorTecla::Ctrl],
+            tecla: TeclaAtalho::M,
+        };
+        exec.executar(&acao).unwrap();
+        assert_eq!(
+            injetor.chamadas(),
+            vec![Atalho {
+                modificadores: vec![ModificadorTecla::Ctrl, ModificadorTecla::Shift],
+                tecla: TeclaAtalho::M,
+            }]
+        );
+
+        injetor.definir_falha(Some(ErroTeclado::Indisponivel));
+        assert_eq!(exec.executar(&acao), Err(ErroAcao::AtalhoIndisponivel));
+
+        // Injetor bloqueante comprova retorno imediato de `ErroAcao::Ocupado`.
+        struct InjetorBloqueante {
+            entrou: Arc<Barrier>,
+            liberar: Arc<Barrier>,
+        }
+        impl InjetorTeclas for InjetorBloqueante {
+            fn enviar(&self, _atalho: &Atalho) -> Result<(), ErroTeclado> {
+                self.entrou.wait();
+                self.liberar.wait();
+                Ok(())
+            }
+        }
+
+        let entrou = Arc::new(Barrier::new(2));
+        let liberar = Arc::new(Barrier::new(2));
+        let exec_bloq = Arc::new(ExecutorSistema::com_injetor(Arc::new(InjetorBloqueante {
+            entrou: Arc::clone(&entrou),
+            liberar: Arc::clone(&liberar),
+        })));
+
+        let exec_thread = Arc::clone(&exec_bloq);
+        let acao_thread = acao.clone();
+        let handle = std::thread::spawn(move || exec_thread.executar(&acao_thread));
+
+        entrou.wait();
+        assert_eq!(exec_bloq.executar(&acao), Err(ErroAcao::Ocupado));
+        liberar.wait();
+        assert_eq!(handle.join().unwrap(), Ok(()));
     }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type TouchEvent } from 'react';
 import {
-  ehIphone,
+  ehIos,
   estaEmTelaCheia,
   obterModoExibicao,
   sugerirNomeAparelho,
@@ -26,9 +26,20 @@ const ROTULOS_CONEXAO: Record<EstadoConexao, string> = {
   conectando: 'Conectando',
   conectado: 'Conectado',
   sem_conexao: 'Sem conexão',
+  desconectado_pelo_pc: 'Desconectado',
 };
 
+export const CHAVE_STORAGE_AVISO_IOS = 'decklume.avisoIosDispensado';
+
 const LIMIAR_DESLIZE_PX = 50;
+
+function lerAvisoIosDispensado(): boolean {
+  try {
+    return window.localStorage.getItem(CHAVE_STORAGE_AVISO_IOS) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function nomeValidoInicial(): string {
   const sugerido = sugerirNomeAparelho()
@@ -74,6 +85,7 @@ export function App() {
     });
   const [erroPareamento, setErroPareamento] = useState<string | null>(null);
   const [paginaAtivaId, setPaginaAtivaId] = useState<string>('');
+  const [geracaoConexao, setGeracaoConexao] = useState(0);
 
   const [emTelaCheia, setEmTelaCheia] = useState<boolean>(() =>
     estaEmTelaCheia(),
@@ -83,13 +95,18 @@ export function App() {
   );
   const [erroTelaCheia, setErroTelaCheia] = useState<string | null>(null);
   const [erroWakeLock, setErroWakeLock] = useState(false);
+  const [coberturaDispensada, setCoberturaDispensada] = useState(false);
+  const [avisoIosDispensado, setAvisoIosDispensado] = useState<boolean>(() =>
+    lerAvisoIosDispensado(),
+  );
 
   const temFullscreen = suportaFullscreenApi();
   const temWakeLock = suportaWakeLockApi();
-  const iphoneForaStandalone =
-    ehIphone() &&
-    modoExibicao !== 'standalone' &&
-    modoExibicao !== 'fullscreen';
+  const emStandalone =
+    modoExibicao === 'standalone' || modoExibicao === 'fullscreen';
+  const modoIosOuSemFullscreen = ehIos() || !temFullscreen;
+  const mostrarAvisoIos =
+    modoIosOuSemFullscreen && !emStandalone && !avisoIosDispensado;
   const contextoSeguro =
     typeof window !== 'undefined' && Boolean(window.isSecureContext);
 
@@ -98,11 +115,51 @@ export function App() {
   const desmontadoRef = useRef(false);
   const proximoPedidoIdRef = useRef(1);
   const inicioToqueXRef = useRef<number | null>(null);
+  const esteveEmTelaCheiaRef = useRef<boolean>(estaEmTelaCheia());
+  const processandoCoberturaRef = useRef(false);
+  const credencialSessaoRef = useRef(credencialSessao);
+  const nomeAparelhoRef = useRef(nomeAparelho);
+  credencialSessaoRef.current = credencialSessao;
+  nomeAparelhoRef.current = nomeAparelho;
 
   useEffect(() => {
     if (extrairSegredoDoFragmento(window.location.hash) !== null) {
       apagarFragmentoDaUrl();
     }
+
+    const aoMudarHash = () => {
+      const segredo = extrairSegredoDoFragmento(window.location.hash);
+      if (segredo === null) {
+        return;
+      }
+      apagarFragmentoDaUrl();
+
+      const credencialAtual = credencialSessaoRef.current ?? carregarCredencial();
+      if (credencialAtual !== null) {
+        setCredencialSessao(credencialAtual);
+        setPareadoNaTela(true);
+        setPareamentoPendente(null);
+        setErroPareamento(null);
+        setGeracaoConexao((atual) => atual + 1);
+        return;
+      }
+
+      const id = proximoPedidoIdRef.current;
+      proximoPedidoIdRef.current += 1;
+      setErroPareamento(null);
+      setPareamentoPendente({
+        id,
+        modo: 'segredo',
+        valor: segredo,
+        nome: nomeAparelhoRef.current.trim() || 'Celular',
+      });
+      setGeracaoConexao((atual) => atual + 1);
+    };
+
+    window.addEventListener('hashchange', aoMudarHash);
+    return () => {
+      window.removeEventListener('hashchange', aoMudarHash);
+    };
   }, []);
 
   const aoParear = useCallback((novaCredencial: CredencialAparelho) => {
@@ -134,6 +191,7 @@ export function App() {
   } = usarConexao({
     credencialInicial: credencialSessao,
     pareamentoPendente,
+    geracaoConexao,
     aoParear,
     aoPerderAutorizacao,
     aoFalharPareamento,
@@ -169,8 +227,15 @@ export function App() {
     desmontadoRef.current = false;
 
     const aoMudarTelaCheia = () => {
-      setEmTelaCheia(estaEmTelaCheia());
+      const agoraTelaCheia = estaEmTelaCheia();
+      setEmTelaCheia(agoraTelaCheia);
       setModoExibicao(obterModoExibicao());
+      if (agoraTelaCheia) {
+        esteveEmTelaCheiaRef.current = true;
+      } else if (esteveEmTelaCheiaRef.current) {
+        esteveEmTelaCheiaRef.current = false;
+        setCoberturaDispensada(false);
+      }
     };
 
     const aoMudarVisibilidade = () => {
@@ -199,6 +264,12 @@ export function App() {
     };
   }, [solicitarWakeLock]);
 
+  useEffect(() => {
+    if (estado !== 'conectado') {
+      setCoberturaDispensada(false);
+    }
+  }, [estado]);
+
   const aoClicarBotao = (botaoId: string) => {
     const enviou = enviarToque(botaoId);
     if (!enviou) {
@@ -217,9 +288,66 @@ export function App() {
     setErroTelaCheia(null);
     try {
       await document.documentElement.requestFullscreen();
-      setEmTelaCheia(estaEmTelaCheia());
+      const agora = estaEmTelaCheia();
+      setEmTelaCheia(agora);
+      if (agora) {
+        esteveEmTelaCheiaRef.current = true;
+      }
     } catch {
       setErroTelaCheia('Não foi possível entrar em tela cheia.');
+    }
+  };
+
+  const aoTocarCobertura = async () => {
+    if (processandoCoberturaRef.current) {
+      return;
+    }
+    if (modoIosOuSemFullscreen) {
+      setCoberturaDispensada(true);
+      return;
+    }
+    processandoCoberturaRef.current = true;
+    try {
+      try {
+        await document.documentElement.requestFullscreen({
+          navigationUI: 'hide',
+        });
+        const agora = estaEmTelaCheia();
+        setEmTelaCheia(agora);
+        if (agora) {
+          esteveEmTelaCheiaRef.current = true;
+        }
+      } catch {
+        // Falha não impede orientation.lock nem trava o painel.
+      }
+
+      const orientacao =
+        typeof screen !== 'undefined'
+          ? (screen.orientation as
+              | (ScreenOrientation & {
+                  lock?: (orientation: 'landscape') => Promise<void>;
+                })
+              | undefined)
+          : undefined;
+      if (typeof orientacao?.lock === 'function') {
+        try {
+          await orientacao.lock('landscape');
+        } catch {
+          // Falha não trava o painel.
+        }
+      }
+    } finally {
+      processandoCoberturaRef.current = false;
+      setCoberturaDispensada(true);
+    }
+  };
+
+  const aoFecharAvisoIos = () => {
+    setAvisoIosDispensado(true);
+    try {
+      window.localStorage.setItem(CHAVE_STORAGE_AVISO_IOS, '1');
+    } catch {
+      // Ignora erro de armazenamento indisponível.
     }
   };
 
@@ -277,17 +405,56 @@ export function App() {
     }
   };
 
-  const mostrarBotaoTelaCheia =
-    temFullscreen &&
+  const mostrarBotaoTelaCheia = temFullscreen && !emTelaCheia && !emStandalone;
+  const mostrarCobertura =
+    estado === 'conectado' &&
     !emTelaCheia &&
-    modoExibicao !== 'standalone' &&
-    modoExibicao !== 'fullscreen';
+    !emStandalone &&
+    !coberturaDispensada;
 
   const mostrarAvisoWakeLock = !temWakeLock || erroWakeLock;
   const pareandoAtivo = estadoPareamento !== 'nenhum';
 
   return (
     <main className="painel">
+      {mostrarCobertura && (
+        <div
+          className="cobertura-inicio"
+          data-testid="cobertura-inicio"
+          role="button"
+          tabIndex={0}
+          aria-label="Toque para começar"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onPointerUp={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void aoTocarCobertura();
+          }}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              void aoTocarCobertura();
+            }
+          }}
+        >
+          <div className="cobertura-inicio-conteudo">
+            <span className="cobertura-inicio-titulo">Toque para começar</span>
+            {!modoIosOuSemFullscreen && (
+              <span className="cobertura-inicio-subtitulo">
+                Abre o painel em tela cheia
+              </span>
+            )}
+          </div>
+        </div>
+      )}
       <header className="topo">
         <div className="marca">
           <span className="titulo">Decklume</span>
@@ -313,7 +480,17 @@ export function App() {
       </header>
 
       <section className="area-central">
-        {!pareadoNaTela ? (
+        {estado === 'desconectado_pelo_pc' ? (
+          <div
+            className="cartao-desconectado"
+            data-testid="aviso-desconectado-pc"
+            role="status"
+          >
+            <p className="texto-desconectado">
+              Desconectado pelo PC. Clique em Conectar no Decklume para voltar.
+            </p>
+          </div>
+        ) : !pareadoNaTela ? (
           pareamentoPendente !== null && pareamentoPendente.modo === 'segredo' ? (
             <div className="cartao-pareamento">
               <h1 className="titulo-pareamento">Parear</h1>
@@ -443,7 +620,7 @@ export function App() {
         {(ultimoErroProtocolo !== null ||
           erroTelaCheia !== null ||
           mostrarAvisoWakeLock ||
-          iphoneForaStandalone) && (
+          mostrarAvisoIos) && (
           <div className="mensagens" aria-live="polite">
             {ultimoErroProtocolo !== null && (
               <p className="retorno-alerta">{ultimoErroProtocolo}</p>
@@ -456,10 +633,21 @@ export function App() {
                 Ajuste o bloqueio automático da tela no aparelho
               </p>
             )}
-            {iphoneForaStandalone && (
-              <p className="aviso-sistema">
-                Toque em Compartilhar e depois em Adicionar à Tela de Início
-              </p>
+            {mostrarAvisoIos && (
+              <div className="aviso-ios" role="note">
+                <span>
+                  Para tela cheia no iPhone: Compartilhar → Adicionar à Tela de
+                  Início
+                </span>
+                <button
+                  type="button"
+                  className="botao-fechar-aviso"
+                  aria-label="Fechar aviso"
+                  onClick={aoFecharAvisoIos}
+                >
+                  ×
+                </button>
+              </div>
             )}
           </div>
         )}

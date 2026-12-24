@@ -14,7 +14,11 @@ import {
   type LayoutPainel,
 } from './protocolo';
 
-export type EstadoConexao = 'conectando' | 'conectado' | 'sem_conexao';
+export type EstadoConexao =
+  | 'conectando'
+  | 'conectado'
+  | 'sem_conexao'
+  | 'desconectado_pelo_pc';
 export type EstadoPareamento = 'nenhum' | 'enviando' | 'aguardando_confirmacao';
 
 export interface RetornoBotao {
@@ -25,6 +29,8 @@ export interface RetornoBotao {
 
 export const ESPERAS_RECONEXAO_MS = [1000, 2000, 4000, 8000, 15000] as const;
 const DURACAO_RETORNO_BOTAO_MS = 1200;
+const TEXTO_ATALHO_INDISPONIVEL =
+  'Atalho indisponível. Veja o aviso na janela do Decklume no PC.';
 
 export interface PedidoPareamentoCliente {
   id: number;
@@ -36,6 +42,7 @@ export interface PedidoPareamentoCliente {
 export interface ParametrosConexao {
   credencialInicial: CredencialAparelho | null;
   pareamentoPendente: PedidoPareamentoCliente | null;
+  geracaoConexao?: number;
   aoParear: (credencial: CredencialAparelho) => void;
   aoPerderAutorizacao: (mensagem: string) => void;
   aoFalharPareamento: (mensagem: string) => void;
@@ -53,6 +60,7 @@ export interface EstadoUsoConexao {
 export function usarConexao({
   credencialInicial,
   pareamentoPendente,
+  geracaoConexao = 0,
   aoParear,
   aoPerderAutorizacao,
   aoFalharPareamento,
@@ -128,9 +136,9 @@ export function usarConexao({
 
   const chaveSessao =
     credencialInicial !== null
-      ? `cred:${credencialInicial.aparelhoId}:${credencialInicial.chave}`
+      ? `cred:${credencialInicial.aparelhoId}:${credencialInicial.chave}:${geracaoConexao}`
       : pareamentoPendente !== null
-        ? `par:${pareamentoPendente.id}`
+        ? `par:${pareamentoPendente.id}:${geracaoConexao}`
         : 'ocioso';
 
   useEffect(() => {
@@ -150,6 +158,7 @@ export function usarConexao({
 
     let cancelado = false;
     let bloquearReconexao = false;
+    let desconectadoPeloPc = false;
     let credencialAtiva = credencialInicialAtual;
     let pareamentoAtivo = pareamentoInicial;
     let timerReconexao: ReturnType<typeof setTimeout> | null = null;
@@ -324,6 +333,7 @@ export function usarConexao({
           }
           mapaSeqBotaoRef.current.delete(msg.seq);
           if (msg.ok) {
+            setUltimoErroProtocolo(null);
             registrarRetornoBotao(botaoId, {
               estado: 'ok',
               texto: 'OK',
@@ -331,7 +341,14 @@ export function usarConexao({
             });
           } else {
             const texto =
-              msg.erro === 'botao_desconhecido' ? 'Indisponível' : 'Erro';
+              msg.erro === 'botao_desconhecido' || msg.erro === 'atalho_indisponivel'
+                ? 'Indisponível'
+                : msg.erro === 'ocupado'
+                  ? 'Ocupado'
+                  : 'Erro';
+            if (msg.erro === 'atalho_indisponivel') {
+              setUltimoErroProtocolo(TEXTO_ATALHO_INDISPONIVEL);
+            }
             registrarRetornoBotao(botaoId, {
               estado: 'erro',
               texto,
@@ -342,6 +359,22 @@ export function usarConexao({
         }
 
         if (msg.tipo === 'erro') {
+          if (msg.codigo === 'desconectado_pelo_pc') {
+            bloquearReconexao = true;
+            desconectadoPeloPc = true;
+            limparTimer();
+            desafioAtualRef.current = null;
+            chaveBytesRef.current = null;
+            contadorSessaoRef.current = 0;
+            setEstadoPareamento('nenhum');
+            setLayout(null);
+            limparRetornos();
+            setUltimoErroProtocolo(null);
+            setEstado('desconectado_pelo_pc');
+            ws.close();
+            return;
+          }
+
           if (msg.codigo === 'nao_autorizado') {
             bloquearReconexao = true;
             credencialAtiva = null;
@@ -437,6 +470,10 @@ export function usarConexao({
 
         desafioAtualRef.current = null;
         limparRetornos();
+        if (desconectadoPeloPc) {
+          setEstado('desconectado_pelo_pc');
+          return;
+        }
         setEstado('sem_conexao');
         agendarReconexao();
       };

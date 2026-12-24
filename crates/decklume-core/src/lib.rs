@@ -10,6 +10,7 @@ mod persistencia;
 pub mod protocolo;
 pub mod servidor;
 pub mod sessao;
+pub mod teclado;
 pub mod usb;
 
 pub use acoes::{ErroAcao, ExecutorAcoes, ExecutorFalso, ExecutorSistema};
@@ -20,16 +21,17 @@ pub use aparelhos::{
 };
 pub use config::{ConfigServidor, ENDERECO_PADRAO, ErroConfiguracao, PORTA_PADRAO};
 pub use layout::{
-    AcaoBotao, BotaoConfig, BotaoPublico, ConfigLayout, ErroLayout, ErroValidacaoLayout,
-    GerenciadorLayout, Grade, LayoutPublico, PaginaConfig, PaginaPublica, VERSAO_ARQUIVO_CONFIG,
-    caminho_config_padrao, gerar_id_curto, validar_argumentos_programa, validar_caminho_absoluto,
-    validar_config, validar_cor_hex, validar_texto_imprimivel, validar_url_site,
+    AcaoBotao, Atalho, BotaoConfig, BotaoPublico, ConfigLayout, ErroLayout, ErroValidacaoLayout,
+    GerenciadorLayout, Grade, LayoutPublico, ModificadorTecla, PaginaConfig, PaginaPublica,
+    TeclaAtalho, VERSAO_ARQUIVO_CONFIG, caminho_config_padrao, gerar_id_curto,
+    validar_argumentos_programa, validar_atalho, validar_caminho_absoluto, validar_config,
+    validar_cor_hex, validar_texto_imprimivel, validar_url_site,
 };
 pub use limitador::{LIMITE_MENSAGENS_POR_SEGUNDO, LimitadorTaxa};
 pub use pareamento::{
     ALFABETO_CROCKFORD, ConfigSeguranca, ControleAcesso, ConviteCriado, ConviteUsbCriado,
     DecisaoPareamento, ErroPareamento, LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO,
-    MAX_TENTATIVAS_ERRADAS_CONVITE, NOME_PADRAO_USB, PRAZO_AUTENTICACAO,
+    MAX_TENTATIVAS_ERRADAS_CONVITE, MotivoEncerramentoSessao, NOME_PADRAO_USB, PRAZO_AUTENTICACAO,
     PRAZO_CONFIRMACAO_PAREAMENTO, ResultadoInicioPareamento, TentativaPareamento, VALIDADE_CONVITE,
 };
 pub use protocolo::{
@@ -39,9 +41,22 @@ pub use protocolo::{
     interpretar_mensagem_texto, serializar_mensagem_servidor,
 };
 pub use servidor::{
-    ErroServidor, LIMITE_CONEXOES_WS, ServidorVinculado, criar_router, vincular_servidor,
+    ControleSessoesServidor, ErroServidor, LIMITE_CONEXOES_WS, ServidorVinculado, criar_router,
+    vincular_servidor,
 };
 pub use sessao::{
     SessaoAutenticada, calcular_mac_pressionar, calcular_prova_autenticacao, gerar_desafio,
     json_canonico_pressionar_sem_mac, verificar_mac_pressionar, verificar_prova_autenticacao,
 };
+pub use teclado::{
+    DeteccaoSessao, ErroTeclado, EstadoFalhaTeclado, InjetorFalso, InjetorSistema, InjetorTeclas,
+    MotivoFalhaTeclado, NOME_ARQUIVO_TOKEN_PORTAL, OrigemDeteccaoSessao, SessaoGrafica,
+    caminho_token_portal_padrao, detectar_sessao_grafica, sessao_wayland,
+};
+
+/// Inicializa o registro de logs no terminal (idempotente).
+pub fn inicializar_logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+}

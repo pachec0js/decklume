@@ -249,16 +249,30 @@ struct ConviteUsbAtivo {
     tentativas_erradas: u8,
 }
 
+/// Motivo pelo qual uma sessão autenticada foi encerrada pelo servidor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotivoEncerramentoSessao {
+    AparelhoRevogado,
+    DesconectadoPeloPc,
+}
+
 struct SessaoAtiva {
     id_sessao: u64,
     aparelho_id: String,
-    revogacao_tx: oneshot::Sender<()>,
+    encerramento_tx: oneshot::Sender<MotivoEncerramentoSessao>,
 }
 
 /// Guarda RAII que remove a sessão da tabela ativa quando a conexão WebSocket termina.
 pub struct RegistroSessaoAtiva {
     acesso: Arc<ControleAcesso>,
     id_sessao: u64,
+}
+
+impl RegistroSessaoAtiva {
+    /// Identificador único desta sessão autenticada dentro do `ControleAcesso`.
+    pub fn id_sessao(&self) -> u64 {
+        self.id_sessao
+    }
 }
 
 impl Drop for RegistroSessaoAtiva {
@@ -583,7 +597,7 @@ impl ControleAcesso {
     ) -> Option<(
         SessaoAutenticada,
         RegistroSessaoAtiva,
-        oneshot::Receiver<()>,
+        oneshot::Receiver<MotivoEncerramentoSessao>,
     )> {
         let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
 
@@ -602,11 +616,11 @@ impl ControleAcesso {
         let id_sessao = estado.proximo_id_sessao;
         estado.proximo_id_sessao += 1;
 
-        let (revogacao_tx, revogacao_rx) = oneshot::channel();
+        let (encerramento_tx, encerramento_rx) = oneshot::channel();
         estado.sessoes_ativas.push(SessaoAtiva {
             id_sessao,
             aparelho_id: aparelho_id.to_owned(),
-            revogacao_tx,
+            encerramento_tx,
         });
 
         let sessao = SessaoAutenticada::nova(aparelho_id.to_owned(), chave, desafio.to_owned());
@@ -615,13 +629,35 @@ impl ControleAcesso {
             id_sessao,
         };
 
-        Some((sessao, registro, revogacao_rx))
+        Some((sessao, registro, encerramento_rx))
     }
 
     /// Lista os aparelhos pareados sem chave secreta.
     pub fn listar_aparelhos(&self) -> Vec<ResumoAparelho> {
         let estado = self.estado.lock().expect("mutex de acesso não envenenado");
         estado.aparelhos.listar()
+    }
+
+    /// Encerra imediatamente as sessões ativas cujos IDs constam em `ids_sessao`,
+    /// sem remover o aparelho pareado nem sua chave. Retorna quantas sessões foram sinalizadas.
+    pub fn encerrar_sessoes(&self, ids_sessao: &[u64], motivo: MotivoEncerramentoSessao) -> usize {
+        if ids_sessao.is_empty() {
+            return 0;
+        }
+        let mut estado = self.estado.lock().expect("mutex de acesso não envenenado");
+        let mut encerradas = 0_usize;
+        let mut restantes = Vec::with_capacity(estado.sessoes_ativas.len());
+        for sessao in estado.sessoes_ativas.drain(..) {
+            if ids_sessao.contains(&sessao.id_sessao) {
+                if sessao.encerramento_tx.send(motivo).is_ok() {
+                    encerradas += 1;
+                }
+            } else {
+                restantes.push(sessao);
+            }
+        }
+        estado.sessoes_ativas = restantes;
+        encerradas
     }
 
     /// Revoga um aparelho no arquivo e encerra imediatamente todas as sessões ativas dele.
@@ -632,7 +668,9 @@ impl ControleAcesso {
         let mut restantes = Vec::with_capacity(estado.sessoes_ativas.len());
         for sessao in estado.sessoes_ativas.drain(..) {
             if sessao.aparelho_id == aparelho_id {
-                let _ = sessao.revogacao_tx.send(());
+                let _ = sessao
+                    .encerramento_tx
+                    .send(MotivoEncerramentoSessao::AparelhoRevogado);
             } else {
                 restantes.push(sessao);
             }
@@ -1166,5 +1204,57 @@ mod tests {
             ),
             ResultadoInicioPareamento::PareadoDireto { resumo, .. } if resumo.nome == "Pixel 8"
         ));
+    }
+
+    #[test]
+    fn encerrar_sessoes_sinaliza_apenas_ids_alvo_e_mantem_aparelho_pareado() {
+        use crate::sessao::calcular_prova_autenticacao;
+
+        let (_dir, acesso) = criar_acesso();
+        let convite = acesso.criar_convite_usb("Pixel 8").unwrap();
+        let (resumo, chave) = match acesso.iniciar_pareamento(
+            TentativaPareamento::Segredo(convite.segredo().to_owned()),
+            "Celular".to_owned(),
+            Instant::now(),
+        ) {
+            ResultadoInicioPareamento::PareadoDireto { resumo, chave } => (resumo, chave),
+            outro => panic!("esperava PareadoDireto, recebeu {outro:?}"),
+        };
+
+        let desafio_1 = "desafio-1";
+        let prova_1 = calcular_prova_autenticacao(&chave, desafio_1);
+        let (_s1, r1, mut rx1) = acesso
+            .autenticar_e_registrar(&resumo.aparelho_id, desafio_1, &prova_1)
+            .unwrap();
+        let id1 = r1.id_sessao();
+
+        let desafio_2 = "desafio-2";
+        let prova_2 = calcular_prova_autenticacao(&chave, desafio_2);
+        let (_s2, _r2, mut rx2) = acesso
+            .autenticar_e_registrar(&resumo.aparelho_id, desafio_2, &prova_2)
+            .unwrap();
+
+        assert_eq!(
+            acesso.encerrar_sessoes(&[id1], MotivoEncerramentoSessao::DesconectadoPeloPc),
+            1
+        );
+        assert_eq!(
+            rx1.try_recv(),
+            Ok(MotivoEncerramentoSessao::DesconectadoPeloPc)
+        );
+        assert_eq!(
+            rx2.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+
+        // O aparelho continua pareado e pode autenticar de novo.
+        assert_eq!(acesso.listar_aparelhos().len(), 1);
+        let desafio_3 = "desafio-3";
+        let prova_3 = calcular_prova_autenticacao(&chave, desafio_3);
+        assert!(
+            acesso
+                .autenticar_e_registrar(&resumo.aparelho_id, desafio_3, &prova_3)
+                .is_some()
+        );
     }
 }

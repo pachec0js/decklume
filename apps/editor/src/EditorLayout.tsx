@@ -1,17 +1,22 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   api,
   type BotaoConfig,
   type ConfigLayout,
   type Grade,
+  type ModificadorTecla,
+  type TeclaAtalho,
 } from './api';
+import { ModalAtalho } from './ModalAtalho';
 import {
   corTextoContraste,
+  formatarAtalho,
   MAX_COLUNAS,
   MAX_LINHAS,
   MAX_PAGINAS,
   MIN_COLUNAS,
   MIN_LINHAS,
+  ordenarModificadores,
   parsearErroComandoLayout,
   validarFormularioBotao,
   validarNomePagina,
@@ -26,6 +31,10 @@ interface CelulaSelecionada {
   coluna: number;
 }
 
+interface EditorLayoutProps {
+  ehWayland?: boolean;
+}
+
 function rascunhoVazio(): RascunhoBotao {
   return {
     rotulo: '',
@@ -34,6 +43,8 @@ function rascunhoVazio(): RascunhoBotao {
     caminho: '',
     argumentosTexto: '',
     url: '',
+    modificadores: [],
+    tecla: null,
   };
 }
 
@@ -47,6 +58,8 @@ function rascunhoDeBotao(botao: BotaoConfig): RascunhoBotao {
         caminho: botao.acao.caminho,
         argumentosTexto: botao.acao.argumentos.join('\n'),
         url: '',
+        modificadores: [],
+        tecla: null,
       };
     case 'site':
       return {
@@ -56,6 +69,8 @@ function rascunhoDeBotao(botao: BotaoConfig): RascunhoBotao {
         caminho: '',
         argumentosTexto: '',
         url: botao.acao.url,
+        modificadores: [],
+        tecla: null,
       };
     case 'pasta':
       return {
@@ -65,6 +80,19 @@ function rascunhoDeBotao(botao: BotaoConfig): RascunhoBotao {
         caminho: botao.acao.caminho,
         argumentosTexto: '',
         url: '',
+        modificadores: [],
+        tecla: null,
+      };
+    case 'atalho':
+      return {
+        rotulo: botao.rotulo,
+        cor: botao.cor,
+        tipo: 'atalho',
+        caminho: '',
+        argumentosTexto: '',
+        url: '',
+        modificadores: ordenarModificadores(botao.acao.modificadores),
+        tecla: botao.acao.tecla,
       };
   }
 }
@@ -72,17 +100,26 @@ function rascunhoDeBotao(botao: BotaoConfig): RascunhoBotao {
 function rascunhoIgualAoBotao(rascunho: RascunhoBotao, botao: BotaoConfig | null): boolean {
   if (botao === null) return false;
   const original = rascunhoDeBotao(botao);
+  const modsRascunho = ordenarModificadores(rascunho.modificadores);
+  const modsOriginal = ordenarModificadores(original.modificadores);
+  const mesmosMods =
+    modsRascunho.length === modsOriginal.length &&
+    modsRascunho.every((mod, idx) => mod === modsOriginal[idx]);
   return (
     rascunho.rotulo === original.rotulo &&
     rascunho.cor === original.cor &&
     rascunho.tipo === original.tipo &&
     rascunho.caminho === original.caminho &&
     rascunho.argumentosTexto === original.argumentosTexto &&
-    rascunho.url === original.url
+    rascunho.url === original.url &&
+    rascunho.tecla === original.tecla &&
+    mesmosMods
   );
 }
 
-export function EditorLayout() {
+export function EditorLayout({ ehWayland = false }: EditorLayoutProps) {
+  const botaoDefinirAtalhoRef = useRef<HTMLButtonElement | null>(null);
+  const [modalAtalhoAberta, setModalAtalhoAberta] = useState(false);
   const [layout, setLayout] = useState<ConfigLayout | null>(null);
   const [paginaAtivaId, setPaginaAtivaId] = useState<string>('');
   const [celulaSelecionada, setCelulaSelecionada] = useState<CelulaSelecionada | null>(null);
@@ -306,9 +343,12 @@ export function EditorLayout() {
         campo === 'cor' ||
         campo === 'caminho' ||
         campo === 'argumentos' ||
-        campo === 'url'
+        campo === 'url' ||
+        campo === 'atalho'
       ) {
         setErrosCampo({ [campo]: mensagem });
+      } else if (campo === 'modificadores' || campo === 'tecla') {
+        setErrosCampo({ atalho: mensagem });
       } else {
         setErrosCampo({ geral: mensagem });
       }
@@ -673,6 +713,7 @@ export function EditorLayout() {
                     <option value="site">Abrir site</option>
                     <option value="programa">Abrir programa</option>
                     <option value="pasta">Abrir pasta</option>
+                    <option value="atalho">Atalho de teclado</option>
                   </select>
                 </div>
 
@@ -759,6 +800,59 @@ export function EditorLayout() {
                   </div>
                 )}
 
+                {rascunho.tipo === 'atalho' && (
+                  <div className="campo-editor">
+                    <label htmlFor="botao-atalho">Atalho de teclado</label>
+                    <div className="linha-atalho">
+                      <input
+                        id="botao-atalho"
+                        type="text"
+                        readOnly
+                        placeholder="Nenhum atalho definido"
+                        value={formatarAtalho(rascunho.modificadores, rascunho.tecla)}
+                        disabled={ocupado}
+                      />
+                      <button
+                        ref={botaoDefinirAtalhoRef}
+                        type="button"
+                        disabled={ocupado}
+                        onClick={() => setModalAtalhoAberta(true)}
+                      >
+                        Definir atalho
+                      </button>
+                      <button
+                        type="button"
+                        className="discreto"
+                        disabled={ocupado}
+                        onClick={() => {
+                          setRascunho((atual) => ({
+                            ...atual,
+                            modificadores: [],
+                            tecla: null,
+                          }));
+                          setErrosCampo((atuais) => {
+                            const copia = { ...atuais };
+                            delete copia.atalho;
+                            return copia;
+                          });
+                        }}
+                      >
+                        Limpar
+                      </button>
+                    </div>
+                    {ehWayland && (
+                      <p className="aviso-wayland">
+                        O sistema vai pedir permissão para o Decklume controlar o teclado.
+                      </p>
+                    )}
+                    {errosCampo.atalho !== undefined && (
+                      <p className="erro-campo" role="alert">
+                        {errosCampo.atalho}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {errosCampo.geral !== undefined && (
                   <p className="erro-campo" role="alert">
                     {errosCampo.geral}
@@ -793,6 +887,31 @@ export function EditorLayout() {
             )}
           </div>
         </div>
+      )}
+      {modalAtalhoAberta && (
+        <ModalAtalho
+          modificadoresIniciais={rascunho.modificadores}
+          teclaInicial={rascunho.tecla}
+          ehWayland={ehWayland}
+          aoConfirmar={(mods: ModificadorTecla[], tecla: TeclaAtalho) => {
+            setRascunho((atual) => ({
+              ...atual,
+              modificadores: mods,
+              tecla,
+            }));
+            setErrosCampo((atuais) => {
+              const copia = { ...atuais };
+              delete copia.atalho;
+              return copia;
+            });
+            setModalAtalhoAberta(false);
+            botaoDefinirAtalhoRef.current?.focus();
+          }}
+          aoCancelar={() => {
+            setModalAtalhoAberta(false);
+            botaoDefinirAtalhoRef.current?.focus();
+          }}
+        />
       )}
     </section>
   );

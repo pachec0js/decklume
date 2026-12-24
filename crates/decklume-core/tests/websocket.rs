@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use decklume_core::{
-    AcaoBotao, BotaoConfig, ChaveAparelho, CodigoErroAcao, CodigoErroProtocolo, ConfigLayout,
-    ConfigSeguranca, ConfigServidor, ControleAcesso, ErroAcao, EventoPainel, ExecutorFalso,
-    GerenciadorLayout, Grade, LIMITE_CONEXOES_WS, LIMITE_MENSAGENS_POR_SEGUNDO,
-    LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO, LayoutPublico, MensagemServidor, PaginaConfig,
-    TAMANHO_MAXIMO_MENSAGEM, VERSAO_PROTOCOLO, calcular_mac_pressionar,
-    calcular_prova_autenticacao, vincular_servidor,
+    AcaoBotao, Atalho, BotaoConfig, ChaveAparelho, CodigoErroAcao, CodigoErroProtocolo,
+    ConfigLayout, ConfigSeguranca, ConfigServidor, ControleAcesso, ControleSessoesServidor,
+    ErroAcao, ErroTeclado, EventoPainel, ExecutorAcoes, ExecutorFalso, ExecutorSistema,
+    GerenciadorLayout, Grade, InjetorFalso, InjetorTeclas, LIMITE_CONEXOES_WS,
+    LIMITE_MENSAGENS_POR_SEGUNDO, LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO, LayoutPublico,
+    MensagemServidor, ModificadorTecla, PaginaConfig, TAMANHO_MAXIMO_MENSAGEM, TeclaAtalho,
+    VERSAO_PROTOCOLO, calcular_mac_pressionar, calcular_prova_autenticacao, vincular_servidor,
 };
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
@@ -30,6 +31,7 @@ struct ServidorTeste {
     acesso: Arc<ControleAcesso>,
     layout: Arc<GerenciadorLayout>,
     executor: Arc<ExecutorFalso>,
+    controle_sessoes: ControleSessoesServidor,
     parar: Option<oneshot::Sender<()>>,
     tarefa: JoinHandle<()>,
     _dir: TempDir,
@@ -108,6 +110,7 @@ impl ServidorTeste {
         .await
         .expect("vincular servidor em 127.0.0.1:0");
         let porta = servidor.endereco_local().port();
+        let controle_sessoes = servidor.controle_sessoes();
         let (parar_tx, parar_rx) = oneshot::channel();
 
         let tarefa = tokio::spawn(async move {
@@ -124,6 +127,7 @@ impl ServidorTeste {
             acesso,
             layout,
             executor,
+            controle_sessoes,
             parar: Some(parar_tx),
             tarefa,
             _dir: dir,
@@ -937,7 +941,16 @@ async fn revogacao_fecha_sessao_autenticada_ativa_na_hora() {
             codigo: CodigoErroProtocolo::NaoAutorizado,
         }
     );
-    esperar_fechamento(&mut ws).await;
+    let fechamento = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout aguardando fechamento da revogação");
+    match fechamento {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), 1008);
+            assert_eq!(frame.reason.as_str(), "aparelho_revogado");
+        }
+        outro => panic!("esperava close 1008 aparelho_revogado, recebeu {outro:?}"),
+    }
 
     srv.encerrar().await;
 }
@@ -1584,5 +1597,435 @@ async fn pressionar_executa_com_argumentos_separados_trata_desconhecido_e_falha_
     assert_eq!(srv.layout.obter(), antes);
 
     let _ = ws.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn pressionar_atalho_usa_injetor_nao_expoe_no_layout_e_trata_indisponivel_e_ocupado() {
+    let dir = TempDir::new().expect("criar pasta temporária");
+    let config = ConfigServidor::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, dir.path());
+    let (tx, _rx) = mpsc::channel(64);
+    let acesso = Arc::new(
+        ControleAcesso::com_config(
+            dir.path().join("aparelhos.json"),
+            ConfigSeguranca::default(),
+        )
+        .expect("criar controle de acesso"),
+    );
+    let layout = Arc::new(
+        GerenciadorLayout::carregar(dir.path().join("config.json")).expect("criar layout"),
+    );
+    layout
+        .salvar(ConfigLayout {
+            grade: Grade {
+                linhas: 2,
+                colunas: 2,
+            },
+            paginas: vec![PaginaConfig {
+                id: "p1".to_owned(),
+                nome: "Geral".to_owned(),
+                botoes: vec![BotaoConfig {
+                    id: "btn_mutar".to_owned(),
+                    linha: 0,
+                    coluna: 0,
+                    rotulo: "Mutar".to_owned(),
+                    cor: "#0ea5e9".to_owned(),
+                    acao: AcaoBotao::Atalho {
+                        modificadores: vec![ModificadorTecla::Shift, ModificadorTecla::Ctrl],
+                        tecla: TeclaAtalho::M,
+                    },
+                }],
+            }],
+        })
+        .expect("salvar layout com atalho");
+
+    let injetor = Arc::new(InjetorFalso::novo());
+    let executor: Arc<dyn ExecutorAcoes> = Arc::new(ExecutorSistema::com_injetor(Arc::clone(
+        &injetor,
+    )
+        as Arc<dyn InjetorTeclas>));
+    let servidor = vincular_servidor(
+        config,
+        tx,
+        Arc::clone(&acesso),
+        Arc::clone(&layout),
+        executor,
+    )
+    .await
+    .expect("vincular servidor");
+    let porta = servidor.endereco_local().port();
+    let (parar_tx, parar_rx) = oneshot::channel();
+    let tarefa = tokio::spawn(async move {
+        let _ = servidor
+            .servir_ate(async move {
+                let _ = parar_rx.await;
+            })
+            .await;
+    });
+
+    // Pareia um aparelho e confirma que o `layout` não vaza detalhes do atalho.
+    let mut ws = conectar_ws(porta).await.expect("conectar WS");
+    let desafio = ler_ola(&mut ws).await;
+    let convite = acesso
+        .criar_convite_usb("Celular Atalho")
+        .expect("convite usb");
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": convite.segredo(),
+            "nome": "Celular Atalho",
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let (aparelho_id, chave_b64) = match ler_mensagem_servidor(&mut ws).await {
+        MensagemServidor::Pareado { aparelho_id, chave } => (aparelho_id, chave),
+        outro => panic!("esperava Pareado, recebeu {outro:?}"),
+    };
+    let chave = ChaveAparelho::de_base64url(&chave_b64).unwrap();
+    let prova = calcular_prova_autenticacao(&chave, &desafio);
+    ws.send(Message::text(
+        serde_json::json!({
+            "tipo": "autenticar",
+            "aparelhoId": aparelho_id,
+            "prova": prova,
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Autenticado
+    ));
+    let texto_layout = ler_texto_servidor(&mut ws).await;
+    assert!(!texto_layout.contains("acao"));
+    assert!(!texto_layout.contains("atalho"));
+    assert!(!texto_layout.contains("modificadores"));
+    assert!(!texto_layout.contains("tecla"));
+    assert!(!texto_layout.contains("ctrl"));
+    assert!(!texto_layout.contains("shift"));
+
+    // 1) Sucesso chama injetor com ordem canônica (ctrl, shift).
+    ws.send(Message::text(montar_pressionar(
+        &chave,
+        &desafio,
+        "btn_mutar",
+        1,
+        1,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
+    );
+    assert_eq!(
+        injetor.chamadas(),
+        vec![Atalho {
+            modificadores: vec![ModificadorTecla::Ctrl, ModificadorTecla::Shift],
+            tecla: TeclaAtalho::M,
+        }]
+    );
+
+    // 2) Portal negado/ausente devolve código genérico `atalho_indisponivel`.
+    injetor.definir_falha(Some(ErroTeclado::Indisponivel));
+    ws.send(Message::text(montar_pressionar(
+        &chave,
+        &desafio,
+        "btn_mutar",
+        2,
+        2,
+    )))
+    .await
+    .unwrap();
+    let texto_erro = ler_texto_servidor(&mut ws).await;
+    assert!(!texto_erro.contains("ctrl"));
+    assert!(!texto_erro.contains("shift"));
+    assert_eq!(
+        serde_json::from_str::<MensagemServidor>(&texto_erro).unwrap(),
+        MensagemServidor::Resultado {
+            seq: 2,
+            ok: false,
+            erro: Some(CodigoErroAcao::AtalhoIndisponivel),
+        }
+    );
+
+    let _ = ws.close(None).await;
+    let _ = parar_tx.send(());
+    let _ = tarefa.await;
+}
+
+#[tokio::test]
+async fn segundo_toque_simultaneo_em_atalho_recebe_ocupado() {
+    struct InjetorLento {
+        entrou_tx: tokio::sync::Notify,
+        liberar_rx: tokio::sync::Notify,
+    }
+    impl InjetorTeclas for InjetorLento {
+        fn enviar(&self, _atalho: &Atalho) -> Result<(), ErroTeclado> {
+            self.entrou_tx.notify_one();
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(self.liberar_rx.notified());
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let config = ConfigServidor::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, dir.path());
+    let (tx, _rx) = mpsc::channel(64);
+    let acesso = Arc::new(
+        ControleAcesso::com_config(
+            dir.path().join("aparelhos.json"),
+            ConfigSeguranca::default(),
+        )
+        .unwrap(),
+    );
+    let layout = Arc::new(GerenciadorLayout::carregar(dir.path().join("config.json")).unwrap());
+    layout
+        .salvar(ConfigLayout {
+            grade: Grade {
+                linhas: 1,
+                colunas: 1,
+            },
+            paginas: vec![PaginaConfig {
+                id: "p1".to_owned(),
+                nome: "Principal".to_owned(),
+                botoes: vec![BotaoConfig {
+                    id: "at_lento".to_owned(),
+                    linha: 0,
+                    coluna: 0,
+                    rotulo: "Lento".to_owned(),
+                    cor: "#0ea5e9".to_owned(),
+                    acao: AcaoBotao::Atalho {
+                        modificadores: vec![ModificadorTecla::Ctrl],
+                        tecla: TeclaAtalho::T,
+                    },
+                }],
+            }],
+        })
+        .unwrap();
+
+    let injetor = Arc::new(InjetorLento {
+        entrou_tx: tokio::sync::Notify::new(),
+        liberar_rx: tokio::sync::Notify::new(),
+    });
+    let executor: Arc<dyn ExecutorAcoes> = Arc::new(ExecutorSistema::com_injetor(Arc::clone(
+        &injetor,
+    )
+        as Arc<dyn InjetorTeclas>));
+    let servidor = vincular_servidor(
+        config,
+        tx,
+        Arc::clone(&acesso),
+        Arc::clone(&layout),
+        executor,
+    )
+    .await
+    .unwrap();
+    let porta = servidor.endereco_local().port();
+    let (parar_tx, parar_rx) = oneshot::channel();
+    let tarefa = tokio::spawn(async move {
+        let _ = servidor
+            .servir_ate(async move {
+                let _ = parar_rx.await;
+            })
+            .await;
+    });
+
+    // Pareia e autentica duas conexões simultâneas.
+    let mut ws1 = conectar_ws(porta).await.unwrap();
+    let d1 = ler_ola(&mut ws1).await;
+    let convite = acesso.criar_convite_usb("Celular 1").unwrap();
+    ws1.send(Message::text(
+        serde_json::json!({
+            "tipo": "parear",
+            "segredo": convite.segredo(),
+            "nome": "Celular 1",
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let (ap_id, chave_b64) = match ler_mensagem_servidor(&mut ws1).await {
+        MensagemServidor::Pareado { aparelho_id, chave } => (aparelho_id, chave),
+        outro => panic!("esperava Pareado, recebeu {outro:?}"),
+    };
+    let chave = ChaveAparelho::de_base64url(&chave_b64).unwrap();
+    autenticar_em_ws(&mut ws1, &d1, &ap_id, &chave).await;
+
+    let mut ws2 = conectar_ws(porta).await.unwrap();
+    let d2 = ler_ola(&mut ws2).await;
+    autenticar_em_ws(&mut ws2, &d2, &ap_id, &chave).await;
+
+    // 1º toque fica retido dentro do injetor.
+    ws1.send(Message::text(montar_pressionar(
+        &chave, &d1, "at_lento", 1, 1,
+    )))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), injetor.entrou_tx.notified())
+        .await
+        .expect("1º toque deveria entrar no injetor");
+
+    // 2º toque simultâneo recebe `ocupado` imediatamente.
+    ws2.send(Message::text(montar_pressionar(
+        &chave, &d2, "at_lento", 2, 1,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws2).await,
+        MensagemServidor::Resultado {
+            seq: 2,
+            ok: false,
+            erro: Some(CodigoErroAcao::Ocupado),
+        }
+    );
+
+    // Libera o 1º toque e confirma conclusão com sucesso.
+    injetor.liberar_rx.notify_one();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws1).await,
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
+    );
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    let _ = parar_tx.send(());
+    let _ = tarefa.await;
+}
+
+#[tokio::test]
+async fn desconectar_sessao_envia_desconectado_pelo_pc_fecha_e_bloqueia_toque_posterior() {
+    use std::collections::HashSet;
+
+    let mut srv = ServidorTeste::iniciar().await;
+    let (mut ws, aparelho_id, chave, desafio) = conectar_e_autenticar(&mut srv).await;
+
+    // 1º toque antes da desconexão funciona normalmente.
+    ws.send(Message::text(montar_pressionar(
+        &chave, &desafio, "teste", 1, 1,
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Resultado {
+            seq: 1,
+            ok: true,
+            erro: None,
+        }
+    );
+    assert!(matches!(
+        srv.eventos.recv().await,
+        Some(EventoPainel::Toque { seq: 1, .. })
+    ));
+    assert_eq!(srv.executor.chamadas().len(), 1);
+
+    // Desconecta a sessão e imediatamente envia um `pressionar` válido antes mesmo de ler o erro.
+    let (sessoes_encerradas, _) = srv
+        .controle_sessoes
+        .desconectar_exceto(&srv.acesso, &HashSet::new());
+    assert_eq!(sessoes_encerradas, 1);
+    let _ = ws
+        .send(Message::text(montar_pressionar(
+            &chave, &desafio, "teste", 2, 2,
+        )))
+        .await;
+
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws).await,
+        MensagemServidor::Erro {
+            codigo: CodigoErroProtocolo::DesconectadoPeloPc,
+        }
+    );
+    let fechamento = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("timeout aguardando fechamento após desconectar");
+    match fechamento {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), 1000);
+            assert_eq!(frame.reason.as_str(), "desconectado_pelo_pc");
+        }
+        None | Some(Err(_)) => {}
+        Some(Ok(outro)) => panic!("esperava close 1000 desconectado_pelo_pc, recebeu {outro:?}"),
+    }
+
+    // Dá uma janela curta para garantir que nenhum toque posterior chegue ao executor ou canal.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(srv.executor.chamadas().len(), 1);
+    assert!(srv.eventos.try_recv().is_err());
+
+    // O aparelho permanece pareado e autentica novamente com a mesma chave.
+    assert_eq!(srv.acesso.listar_aparelhos().len(), 1);
+    let mut ws2 = conectar_ws(srv.porta).await.unwrap();
+    let d2 = ler_ola(&mut ws2).await;
+    autenticar_em_ws(&mut ws2, &d2, &aparelho_id, &chave).await;
+    ws2.send(Message::text(montar_pressionar(&chave, &d2, "teste", 3, 1)))
+        .await
+        .unwrap();
+    assert_eq!(
+        ler_mensagem_servidor(&mut ws2).await,
+        MensagemServidor::Resultado {
+            seq: 3,
+            ok: true,
+            erro: None,
+        }
+    );
+    assert_eq!(srv.executor.chamadas().len(), 2);
+
+    let _ = ws2.close(None).await;
+    srv.encerrar().await;
+}
+
+#[tokio::test]
+async fn desconectar_exceto_fecha_conexao_nao_autenticada_e_impede_autenticacao() {
+    use std::collections::HashSet;
+
+    let mut srv = ServidorTeste::iniciar().await;
+    let (ws_auth, aparelho_id, chave, _desafio_auth) = conectar_e_autenticar(&mut srv).await;
+    let _ = ws_auth;
+
+    let mut ws_pre = conectar_ws(srv.porta).await.unwrap();
+    let desafio_pre = ler_ola(&mut ws_pre).await;
+
+    let (_, pre_auth_encerradas) = srv
+        .controle_sessoes
+        .desconectar_exceto(&srv.acesso, &HashSet::new());
+    assert_eq!(pre_auth_encerradas, 1);
+
+    let prova = calcular_prova_autenticacao(&chave, &desafio_pre);
+    let _ = ws_pre
+        .send(Message::text(
+            serde_json::json!({
+                "tipo": "autenticar",
+                "aparelhoId": aparelho_id,
+                "prova": prova,
+            })
+            .to_string(),
+        ))
+        .await;
+
+    let resposta = tokio::time::timeout(Duration::from_secs(2), ws_pre.next())
+        .await
+        .expect("timeout aguardando fechamento da conexão não autenticada");
+    match resposta {
+        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {}
+        Some(Ok(outro)) => panic!("conexão não autenticada não deveria autenticar: {outro:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(srv.controle_sessoes.sessoes_ativas().is_empty());
+
     srv.encerrar().await;
 }

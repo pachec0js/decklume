@@ -110,14 +110,17 @@ pub enum CodigoErroProtocolo {
     NaoAutorizado,
     NaoAutenticado,
     MensagemRejeitada,
+    DesconectadoPeloPc,
 }
 
-/// Códigos genéricos de erro retornados em `resultado` (nunca expõem caminhos, URLs ou argumentos).
+/// Códigos genéricos de erro retornados em `resultado` (nunca expõem caminhos, URLs, argumentos ou atalhos).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodigoErroAcao {
     BotaoDesconhecido,
     AcaoFalhou,
+    AtalhoIndisponivel,
+    Ocupado,
 }
 
 /// Mensagem enviada pelo PC para o celular.
@@ -459,6 +462,22 @@ mod tests {
             }),
             r#"{"tipo":"resultado","seq":9,"ok":false,"erro":"acao_falhou"}"#
         );
+        assert_eq!(
+            serializar_mensagem_servidor(&MensagemServidor::Resultado {
+                seq: 10,
+                ok: false,
+                erro: Some(CodigoErroAcao::AtalhoIndisponivel),
+            }),
+            r#"{"tipo":"resultado","seq":10,"ok":false,"erro":"atalho_indisponivel"}"#
+        );
+        assert_eq!(
+            serializar_mensagem_servidor(&MensagemServidor::Resultado {
+                seq: 11,
+                ok: false,
+                erro: Some(CodigoErroAcao::Ocupado),
+            }),
+            r#"{"tipo":"resultado","seq":11,"ok":false,"erro":"ocupado"}"#
+        );
         for (codigo, esperado) in [
             (
                 CodigoErroProtocolo::MensagemInvalida,
@@ -491,6 +510,10 @@ mod tests {
             (
                 CodigoErroProtocolo::MensagemRejeitada,
                 r#"{"tipo":"erro","codigo":"mensagem_rejeitada"}"#,
+            ),
+            (
+                CodigoErroProtocolo::DesconectadoPeloPc,
+                r#"{"tipo":"erro","codigo":"desconectado_pelo_pc"}"#,
             ),
         ] {
             assert_eq!(

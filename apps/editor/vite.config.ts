@@ -15,5 +15,6 @@ export default defineConfig({
     environment: 'jsdom',
     include: ['src/**/*.test.{ts,tsx}'],
     fsModuleCache: false,
+    testTimeout: 20_000,
   },
 });

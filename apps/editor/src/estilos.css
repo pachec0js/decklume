@@ -8,13 +8,27 @@ h2 { margin: 0; font-size: 1.05rem; }
 p { margin: 0; line-height: 1.5; color: #b4c0d3; }
 .selo { padding: 4px 12px; border-radius: 99px; font-size: .85rem; background: #3a2a12; color: #fcd68a; }
 .selo.ativo { background: #0f2e20; color: #86efac; }
-.colunas { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.escolha-conexao { width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.opcao-conexao { display: grid; gap: 4px; align-content: center; min-height: 88px; padding: 16px 18px; text-align: left; background: #0b111c; color: #e5eaf3; border: 2px solid #35435c; }
+.opcao-conexao:hover { border-color: #7dd3fc; }
+.opcao-conexao[aria-pressed='true'] { background: #0b2a3d; border-color: #0ea5e9; }
+.opcao-conexao[aria-disabled='true'] { opacity: .5; cursor: default; }
+.linha-conexao { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; background: #0b111c; border-radius: 10px; }
+h3 { margin: 0; font-size: 1rem; }
 section { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 20px; background: #121927; border: 1px solid #202b3f; border-radius: 14px; min-width: 0; }
 ul { list-style: none; margin: 0; padding: 0; width: 100%; display: grid; gap: 8px; }
 ul:empty { display: none; }
 li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; background: #0b111c; border-radius: 10px; }
 li > div:first-child { display: grid; gap: 2px; }
 small { color: #93a1b8; }
+.cartao { width: 100%; background: #0d1420; }
+.cartao li { background: #121927; }
+.pergunta-rede { display: grid; gap: 10px; }
+.situacao-wifi { font-weight: 600; }
+.rede-em-duvida { font-weight: 700; color: #e5eaf3; }
+.outras-opcoes { width: 100%; border: 1px solid #202b3f; border-radius: 10px; background: #0b111c; padding: 8px 12px; }
+.outras-opcoes summary { cursor: pointer; font-size: 0.9rem; font-weight: 600; color: #dbe4f2; }
+.outras-opcoes-conteudo { display: grid; gap: 10px; margin-top: 10px; }
 .acoes { display: flex; flex-wrap: wrap; gap: 8px; }
 button, select { font: inherit; border-radius: 9px; padding: 9px 14px; border: 1px solid transparent; }
 button { background: #0ea5e9; color: #04141f; font-weight: 600; cursor: pointer; }

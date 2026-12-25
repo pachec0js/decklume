@@ -1,14 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  api,
-  type Aparelho,
-  type AparelhoPareado,
-  type ConvitePareamento,
-  type Estado,
-  type PedidoPareamento,
-  type Rede,
-} from './api';
+import { api, type AparelhoPareado, type Estado, type PedidoPareamento } from './api';
+import { ConectarCelular } from './ConectarCelular';
 import { EditorLayout } from './EditorLayout';
+import { textoDoErro } from './textoDoErro';
+import { usarVisibilidade } from './usarVisibilidade';
 
 interface Toque {
   id: number;
@@ -16,19 +11,7 @@ interface Toque {
   hora: string;
 }
 
-interface ConviteAtivo {
-  dados: ConvitePareamento;
-  restante: number;
-}
-
 const MAXIMO_TOQUES = 8;
-
-const TEXTO_APARELHO: Record<Aparelho['estado'], string> = {
-  pronto: 'Pronto para conectar',
-  nao_autorizado: 'Autorize a depuração USB na tela do celular',
-  offline: 'Sem resposta: reconecte o cabo',
-  outro: 'Indisponível',
-};
 
 type MotivoAvisoTeclado = 'sem_sessao_grafica' | 'portal_negado';
 
@@ -52,37 +35,35 @@ function interpretarAvisoTeclado(motivo: string | null): MotivoAvisoTeclado | nu
   return null;
 }
 
-const textoDoErro = (erro: unknown) =>
-  typeof erro === 'string' ? erro : 'Algo deu errado. Tente de novo.';
-
 const formatarDataHora = (segundosUnix: number) =>
   new Date(segundosUnix * 1000).toLocaleString('pt-BR');
 
 export function App() {
   const [estado, setEstado] = useState<Estado | null>(null);
-  const [redes, setRedes] = useState<Rede[]>([]);
-  const [ipEscolhido, setIpEscolhido] = useState('');
-  const [aparelhos, setAparelhos] = useState<Aparelho[]>([]);
   const [pareados, setPareados] = useState<AparelhoPareado[]>([]);
-  const [conviteAtivo, setConviteAtivo] = useState<ConviteAtivo | null>(null);
   const [pedidoPendente, setPedidoPendente] = useState<PedidoPareamento | null>(null);
   const [confirmandoRevogacaoId, setConfirmandoRevogacaoId] = useState<string | null>(null);
   const [toques, setToques] = useState<Toque[]>([]);
   const [ocupado, setOcupado] = useState(false);
   const [erroGeral, setErroGeral] = useState<string | null>(null);
-  const [erroUsb, setErroUsb] = useState<string | null>(null);
-  const [avisoUsb, setAvisoUsb] = useState<string | null>(null);
-  const [erroWifi, setErroWifi] = useState<string | null>(null);
   const [erroPareamento, setErroPareamento] = useState<string | null>(null);
   const [avisoTeclado, setAvisoTeclado] = useState<MotivoAvisoTeclado | null>(null);
   const proximoToque = useRef(0);
+  const ultimaLeitura = useRef(0);
+  const ultimaAplicada = useRef(0);
+  const escutando = useRef(false);
+  const visivel = usarVisibilidade();
 
-  const atualizarRedes = useCallback(async () => {
-    const lista = await api.listarRedes();
-    setRedes(lista);
-    setIpEscolhido((atual) =>
-      lista.some((rede) => rede.ip === atual) ? atual : (lista[0]?.ip ?? ''),
-    );
+  // Respostas fora de ordem não podem trazer de volta uma situação antiga.
+  const atualizarEstado = useCallback(async () => {
+    ultimaLeitura.current += 1;
+    const leitura = ultimaLeitura.current;
+    const valor = await api.estado();
+    if (leitura > ultimaAplicada.current) {
+      ultimaAplicada.current = leitura;
+      setEstado(valor);
+    }
+    return valor;
   }, []);
 
   const atualizarPareados = useCallback(async () => {
@@ -90,13 +71,11 @@ export function App() {
     setPareados(lista);
   }, []);
 
-  const atualizarUsb = useCallback(async () => {
-    const lista = await api.listarUsb();
-    setAparelhos(lista);
-  }, []);
-
   useEffect(() => {
     let ativo = true;
+    const falhar = (erro: unknown) => {
+      if (ativo) setErroGeral(textoDoErro(erro));
+    };
     const pararToque = api.aoTocar((botaoId) => {
       if (!ativo) return;
       proximoToque.current += 1;
@@ -120,76 +99,62 @@ export function App() {
       if (!ativo) return;
       atualizarPareados().catch((erro: unknown) => ativo && setErroPareamento(textoDoErro(erro)));
     });
-    const pararUsbAlterado = api.aoAlterarUsb(() => {
+    const pararWifiAlterado = api.aoAlterarWifi(() => {
       if (!ativo) return;
-      atualizarUsb().catch((erro: unknown) => ativo && setErroUsb(textoDoErro(erro)));
+      atualizarEstado().catch(falhar);
     });
     const pararFalhaTeclado = api.aoFalharTeclado((motivo) => {
       if (!ativo) return;
       setAvisoTeclado(interpretarAvisoTeclado(motivo));
     });
 
-    const falhar = (erro: unknown) => {
-      if (ativo) setErroGeral(textoDoErro(erro));
-    };
     pararToque.catch(falhar);
     pararPedido.catch(falhar);
     pararEncerramento.catch(falhar);
     pararAparelhoPareado.catch(falhar);
-    pararUsbAlterado.catch(falhar);
+    pararWifiAlterado.catch(falhar);
     pararFalhaTeclado.catch(falhar);
 
-    api.estado().then((valor) => {
-      if (!ativo) return;
-      setEstado(valor);
-      setAvisoTeclado((atual) => atual ?? interpretarAvisoTeclado(valor.ultimoMotivoFalhaTeclado));
-    }, falhar);
-    atualizarRedes().catch((erro: unknown) => ativo && setErroWifi(textoDoErro(erro)));
+    // Lê o estado só com a escuta pronta: uma mudança do Wi-Fi na abertura não se perde.
+    pararWifiAlterado
+      .catch(() => undefined)
+      .then(async () => {
+        if (!ativo) return;
+        escutando.current = true;
+        const valor = await atualizarEstado();
+        if (!ativo) return;
+        setAvisoTeclado(
+          (atual) => atual ?? interpretarAvisoTeclado(valor.ultimoMotivoFalhaTeclado),
+        );
+      })
+      .catch(falhar);
     atualizarPareados().catch((erro: unknown) => ativo && setErroPareamento(textoDoErro(erro)));
-    atualizarUsb().catch((erro: unknown) => ativo && setErroUsb(textoDoErro(erro)));
     return () => {
       ativo = false;
       pararToque.then((cancelar) => cancelar()).catch(() => undefined);
       pararPedido.then((cancelar) => cancelar()).catch(() => undefined);
       pararEncerramento.then((cancelar) => cancelar()).catch(() => undefined);
       pararAparelhoPareado.then((cancelar) => cancelar()).catch(() => undefined);
-      pararUsbAlterado.then((cancelar) => cancelar()).catch(() => undefined);
+      pararWifiAlterado.then((cancelar) => cancelar()).catch(() => undefined);
       pararFalhaTeclado.then((cancelar) => cancelar()).catch(() => undefined);
     };
-  }, [atualizarPareados, atualizarRedes, atualizarUsb]);
+  }, [atualizarEstado, atualizarPareados]);
 
-  const dadosConvite = conviteAtivo?.dados ?? null;
-
+  // Com a janela oculta, o sistema pode atrasar ou descartar avisos; ao voltar, confere de novo.
   useEffect(() => {
-    if (dadosConvite === null) {
-      return;
-    }
+    if (!visivel || !escutando.current) return;
+    atualizarEstado().catch((erro: unknown) => setErroGeral(textoDoErro(erro)));
+  }, [atualizarEstado, visivel]);
 
-    const intervalo = setInterval(() => {
-      setConviteAtivo((atual) => {
-        if (atual === null || atual.restante <= 1) {
-          return null;
-        }
-        return { dados: atual.dados, restante: atual.restante - 1 };
-      });
-    }, 1000);
-
-    return () => clearInterval(intervalo);
-  }, [dadosConvite]);
-
-  const executar = async (
-    definirErro: (erro: string | null) => void,
-    acao: () => Promise<void>,
-  ) => {
+  const executar = async (acao: () => Promise<void>, aoFalhar: (erro: string) => void) => {
     setOcupado(true);
-    definirErro(null);
     try {
       await acao();
     } catch (erro) {
-      definirErro(textoDoErro(erro));
+      aoFalhar(textoDoErro(erro));
     } finally {
       try {
-        setEstado(await api.estado());
+        await atualizarEstado();
       } catch (erro) {
         setErroGeral(textoDoErro(erro));
       }
@@ -197,31 +162,17 @@ export function App() {
     }
   };
 
-  const usb = (acao: () => Promise<void>) => {
-    setAvisoUsb(null);
-    return executar(setErroUsb, acao);
+  const executarPareamento = (acao: () => Promise<void>) => {
+    setErroPareamento(null);
+    return executar(acao, setErroPareamento);
   };
-
-  const iniciarPareamento = () =>
-    executar(setErroPareamento, async () => {
-      const novo = await api.criarConvite();
-      setConviteAtivo({ dados: novo, restante: novo.validadeSegundos });
-    });
-
-  const cancelarPareamento = () =>
-    executar(setErroPareamento, async () => {
-      await api.cancelarConvite();
-      setConviteAtivo(null);
-      setPedidoPendente(null);
-    });
 
   const responderPedido = (aceitar: boolean) => {
     if (pedidoPendente === null) return;
     const id = pedidoPendente.pedidoId;
-    return executar(setErroPareamento, async () => {
+    return executarPareamento(async () => {
       await api.responderPareamento(id, aceitar);
       setPedidoPendente(null);
-      setConviteAtivo(null);
       if (aceitar) {
         await atualizarPareados();
       }
@@ -229,13 +180,12 @@ export function App() {
   };
 
   const confirmarRevogacao = (aparelhoId: string) =>
-    executar(setErroPareamento, async () => {
+    executarPareamento(async () => {
       await api.revogarAparelho(aparelhoId);
       setConfirmandoRevogacaoId(null);
       await atualizarPareados();
     });
 
-  const urlWifi = estado?.urlWifi ?? null;
   const semServidor = estado?.localAtivo !== true;
 
   return (
@@ -295,239 +245,65 @@ export function App() {
         </section>
       )}
 
+      <ConectarCelular
+        estado={estado}
+        ocupado={ocupado}
+        semServidor={semServidor}
+        visivel={visivel}
+        pedidoId={pedidoPendente?.pedidoId ?? null}
+        executar={executar}
+        atualizarEstado={atualizarEstado}
+      />
+      {erroPareamento && <p role="alert">{erroPareamento}</p>}
+
       <EditorLayout ehWayland={estado?.ehWayland ?? false} />
 
-      <div className="colunas">
-        <section aria-labelledby="titulo-usb">
-          <h2 id="titulo-usb">Cabo USB (Android)</h2>
-          <p>Ative a Depuração USB nas Opções do desenvolvedor do celular e conecte o cabo.</p>
+      <section aria-labelledby="titulo-pareados">
+        <h2 id="titulo-pareados">Aparelhos pareados</h2>
+        {pareados.length === 0 ? (
+          <p>Nenhum aparelho pareado.</p>
+        ) : (
           <ul>
-            {aparelhos.map((aparelho) => (
-              <li key={aparelho.serial}>
+            {pareados.map((aparelho) => (
+              <li key={aparelho.aparelhoId}>
                 <div>
-                  <strong>{aparelho.modelo ?? aparelho.serial}</strong>
-                  <small>
-                    {aparelho.estado === 'pronto' && aparelho.conectado
-                      ? 'Conectado: painel aberto no celular'
-                      : TEXTO_APARELHO[aparelho.estado]}
-                  </small>
+                  <strong>{aparelho.nome}</strong>
+                  <small>Criado em {formatarDataHora(aparelho.criadoEm)}</small>
+                  <small>Último uso em {formatarDataHora(aparelho.ultimoUsoEm)}</small>
                 </div>
-                {aparelho.estado === 'pronto' && (
+                {confirmandoRevogacaoId === aparelho.aparelhoId ? (
                   <div className="acoes">
-                    {aparelho.conectado ? (
-                      <button
-                        type="button"
-                        className="discreto"
-                        disabled={ocupado}
-                        onClick={() =>
-                          usb(async () => {
-                            await api.desconectarUsb(aparelho.serial);
-                            await atualizarUsb();
-                            setAvisoUsb('Cabo liberado.');
-                          })
-                        }
-                      >
-                        Desconectar
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={ocupado || semServidor}
-                        onClick={() =>
-                          usb(async () => {
-                            await api.conectarUsb(aparelho.serial);
-                            await atualizarUsb();
-                            setAvisoUsb('Painel aberto no celular.');
-                          })
-                        }
-                      >
-                        Conectar
-                      </button>
-                    )}
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-          {aparelhos.length === 0 && !erroUsb && <p>Nenhum celular encontrado.</p>}
-          {erroUsb && <p role="alert">{erroUsb}</p>}
-          {avisoUsb && <p role="status">{avisoUsb}</p>}
-          <button
-            type="button"
-            className="discreto"
-            disabled={ocupado}
-            onClick={() => usb(async () => setAparelhos(await api.listarUsb()))}
-          >
-            Procurar celulares
-          </button>
-        </section>
-
-        <section aria-labelledby="titulo-wifi">
-          <h2 id="titulo-wifi">Wi-Fi (Android e iPhone)</h2>
-          <p className="cuidado">
-            O Wi-Fi usa HTTP sem criptografia: no pareamento por Wi-Fi a chave trafega em texto.
-            Use só em rede doméstica confiável; USB é o modo mais seguro.
-          </p>
-          {urlWifi ? (
-            <>
-              <p>Abra este endereço no navegador do celular:</p>
-              <p className="endereco">{urlWifi}</p>
-              <button
-                type="button"
-                disabled={ocupado}
-                onClick={() =>
-                  executar(setErroWifi, async () => {
-                    if (conviteAtivo !== null) {
-                      await api.cancelarConvite();
-                      setConviteAtivo(null);
-                      setPedidoPendente(null);
-                    }
-                    await api.desligarWifi();
-                  })
-                }
-              >
-                Desligar Wi-Fi
-              </button>
-            </>
-          ) : (
-            <>
-              <label htmlFor="rede">Rede</label>
-              <select
-                id="rede"
-                value={ipEscolhido}
-                disabled={ocupado || redes.length === 0}
-                onChange={(evento) => setIpEscolhido(evento.target.value)}
-              >
-                {redes.length === 0 && <option value="">Nenhuma rede encontrada</option>}
-                {redes.map((rede) => (
-                  <option key={`${rede.nome}-${rede.ip}`} value={rede.ip}>
-                    {rede.nome} ({rede.ip})
-                  </option>
-                ))}
-              </select>
-              <div className="acoes">
-                <button
-                  type="button"
-                  disabled={ocupado || ipEscolhido === ''}
-                  onClick={() =>
-                    executar(setErroWifi, async () => {
-                      if (conviteAtivo !== null) {
-                        await api.cancelarConvite();
-                        setConviteAtivo(null);
-                      }
-                      await api.ligarWifi(ipEscolhido);
-                    })
-                  }
-                >
-                  Ligar Wi-Fi
-                </button>
-                <button
-                  type="button"
-                  className="discreto"
-                  disabled={ocupado}
-                  onClick={() => executar(setErroWifi, atualizarRedes)}
-                >
-                  Atualizar redes
-                </button>
-              </div>
-            </>
-          )}
-          {erroWifi && <p role="alert">{erroWifi}</p>}
-        </section>
-      </div>
-
-      <div className="colunas">
-        <section aria-labelledby="titulo-parear">
-          <h2 id="titulo-parear">Parear aparelho</h2>
-          {conviteAtivo === null ? (
-            <>
-              <p>
-                {urlWifi === null
-                  ? 'Ligue o Wi-Fi para parear pelo QR. Pelo cabo, use Conectar.'
-                  : 'Gere um convite temporário para conectar um novo celular por QR code ou código de 12 caracteres.'}
-              </p>
-              <button
-                type="button"
-                disabled={ocupado || semServidor || urlWifi === null}
-                onClick={iniciarPareamento}
-              >
-                Gerar convite de pareamento
-              </button>
-            </>
-          ) : (
-            <div className="painel-convite">
-              <img
-                className="qr-imagem"
-                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(conviteAtivo.dados.qrSvg)}`}
-                alt="QR code para pareamento"
-              />
-              <div className="dados-convite">
-                <p>Ou digite este código no celular:</p>
-                <p className="codigo-pareamento" data-testid="codigo-pareamento">
-                  {conviteAtivo.dados.codigo}
-                </p>
-                <p data-testid="contagem-convite">Expira em {conviteAtivo.restante} s</p>
-                <button
-                  type="button"
-                  className="discreto"
-                  disabled={ocupado}
-                  onClick={cancelarPareamento}
-                >
-                  Cancelar
-                </button>
-              </div>
-            </div>
-          )}
-          {erroPareamento && <p role="alert">{erroPareamento}</p>}
-        </section>
-
-        <section aria-labelledby="titulo-pareados">
-          <h2 id="titulo-pareados">Aparelhos pareados</h2>
-          {pareados.length === 0 ? (
-            <p>Nenhum aparelho pareado.</p>
-          ) : (
-            <ul>
-              {pareados.map((aparelho) => (
-                <li key={aparelho.aparelhoId}>
-                  <div>
-                    <strong>{aparelho.nome}</strong>
-                    <small>Criado em {formatarDataHora(aparelho.criadoEm)}</small>
-                    <small>Último uso em {formatarDataHora(aparelho.ultimoUsoEm)}</small>
-                  </div>
-                  {confirmandoRevogacaoId === aparelho.aparelhoId ? (
-                    <div className="acoes">
-                      <button
-                        type="button"
-                        disabled={ocupado}
-                        onClick={() => confirmarRevogacao(aparelho.aparelhoId)}
-                      >
-                        Confirmar revogação
-                      </button>
-                      <button
-                        type="button"
-                        className="discreto"
-                        disabled={ocupado}
-                        onClick={() => setConfirmandoRevogacaoId(null)}
-                      >
-                        Cancelar
-                      </button>
-                    </div>
-                  ) : (
+                    <button
+                      type="button"
+                      disabled={ocupado}
+                      onClick={() => confirmarRevogacao(aparelho.aparelhoId)}
+                    >
+                      Confirmar revogação
+                    </button>
                     <button
                       type="button"
                       className="discreto"
                       disabled={ocupado}
-                      onClick={() => setConfirmandoRevogacaoId(aparelho.aparelhoId)}
+                      onClick={() => setConfirmandoRevogacaoId(null)}
                     >
-                      Revogar
+                      Cancelar
                     </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="discreto"
+                    disabled={ocupado}
+                    onClick={() => setConfirmandoRevogacaoId(aparelho.aparelhoId)}
+                  >
+                    Revogar
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
 
       <section aria-labelledby="titulo-toques">
         <h2 id="titulo-toques">Últimos toques</h2>

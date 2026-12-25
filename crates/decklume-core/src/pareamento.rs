@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::aparelhos::{
     ArmazenamentoAparelhos, ChaveAparelho, ErroArmazenamento, ResumoAparelho, agora_unix_segundos,
@@ -289,6 +289,8 @@ struct EstadoInternoAcesso {
     aparelhos: ArmazenamentoAparelhos,
     /// Convites QR e USB são independentes: no máximo um de cada fica ativo por vez.
     convite_qr: Option<ConviteAtivo>,
+    /// Muda quando o convite QR é invalidado por excesso de tentativas erradas.
+    convite_qr_invalidado: watch::Sender<u64>,
     convite_usb: Option<ConviteUsbAtivo>,
     limitador_pareamento: LimitadorTaxa,
     sessoes_ativas: Vec<SessaoAtiva>,
@@ -325,6 +327,7 @@ impl ControleAcesso {
             estado: Mutex::new(EstadoInternoAcesso {
                 aparelhos,
                 convite_qr: None,
+                convite_qr_invalidado: watch::Sender::new(0),
                 convite_usb: None,
                 limitador_pareamento: LimitadorTaxa::new(
                     LIMITE_TENTATIVAS_PAREAMENTO_POR_MINUTO,
@@ -335,6 +338,12 @@ impl ControleAcesso {
             }),
             config,
         })
+    }
+
+    /// Avisa quando o convite QR deixa de valer por excesso de tentativas erradas.
+    pub fn assinar_convite_qr_invalidado(&self) -> watch::Receiver<u64> {
+        let estado = self.estado.lock().expect("mutex de acesso não envenenado");
+        estado.convite_qr_invalidado.subscribe()
     }
 
     /// Prazo máximo para o cliente autenticar após o `ola`.
@@ -458,7 +467,7 @@ impl ControleAcesso {
                 if !corresponde {
                     convite_qr.tentativas_erradas = convite_qr.tentativas_erradas.saturating_add(1);
                     if convite_qr.tentativas_erradas >= MAX_TENTATIVAS_ERRADAS_CONVITE {
-                        estado.convite_qr = None;
+                        invalidar_convite_qr(&mut estado);
                     }
                     return ResultadoInicioPareamento::Invalido;
                 }
@@ -739,9 +748,16 @@ fn registrar_tentativa_errada_segredo(estado: &mut EstadoInternoAcesso) {
     {
         convite_qr.tentativas_erradas = convite_qr.tentativas_erradas.saturating_add(1);
         if convite_qr.tentativas_erradas >= MAX_TENTATIVAS_ERRADAS_CONVITE {
-            estado.convite_qr = None;
+            invalidar_convite_qr(estado);
         }
     }
+}
+
+fn invalidar_convite_qr(estado: &mut EstadoInternoAcesso) {
+    estado.convite_qr = None;
+    estado
+        .convite_qr_invalidado
+        .send_modify(|versao| *versao = versao.wrapping_add(1));
 }
 
 fn decodificar_segredo(bruto: &str) -> Option<[u8; TAMANHO_SEGREDO_PAREAMENTO]> {

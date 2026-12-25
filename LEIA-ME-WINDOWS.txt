@@ -1,8 +1,11 @@
 Decklume — Versão portátil para Windows
 =========================================
 
-Estado atual: prova de conexão (Fatia 1), sem pareamento e sem execução de
-ações reais no PC. Um toque no celular apenas aparece na janela do PC.
+O celular vira um painel de botões que abre sites, programas e pastas e envia
+atalhos de teclado no PC. Os botões são criados na janela do Decklume.
+
+Em "Conectar celular", escolha "Pelo cabo (Android)" ou "Pelo Wi-Fi, com QR Code
+(Android e iPhone)". O Wi-Fi só liga depois que você clica nele.
 
 1. Como abrir
 -------------
@@ -23,22 +26,37 @@ O `adb.exe` já vem junto nesta pasta e é usado automaticamente.
 1. No celular, ative as Opções do desenvolvedor e ligue a "Depuração USB".
 2. Conecte o cabo USB no PC.
 3. Aceite o pedido "Permitir depuração USB" que aparecer na tela do celular.
-4. No Decklume, clique em "Procurar celulares" e depois em "Conectar".
+4. Na janela do Decklume, clique em "Pelo cabo (Android)". O celular aparece
+   sozinho. Clique em "Conectar".
 
 Observação: alguns aparelhos exigem o driver USB do fabricante instalado no
 Windows para serem reconhecidos.
 
 3. Conectar por Wi-Fi (Android e iPhone)
 ----------------------------------------
-Use o Wi-Fi apenas em uma rede confiável: nesta fase ainda não há pareamento
-nem criptografia.
+Use o Wi-Fi apenas na rede da sua casa: a conexão não é criptografada.
 
-1. Na janela do Decklume, escolha a rede e clique em "Ligar Wi-Fi".
-2. Abra o endereço exibido no navegador do celular.
+1. Clique em "Pelo Wi-Fi, com QR Code (Android e iPhone)".
+2. Na primeira vez em uma rede, o Decklume pergunta "Você confia nesta rede?".
+   Clique em "Confiar e ligar". Das próximas vezes, o clique no Wi-Fi já mostra
+   o QR. "Só desta vez" liga agora e não guarda a rede.
+3. Aponte a câmera do celular para o QR que aparece na tela. O celular e o PC
+   precisam estar na mesma rede.
+4. No PC, clique em "Permitir" quando ele perguntar pelo aparelho.
+
+Quando o celular se conecta, o QR some. Para mais um, clique em "Conectar outro
+celular".
+
+Em "Outras opções" ficam o endereço para digitar no celular, a escolha de outra
+rede e "Esquecer esta rede".
 
 Observações importantes:
 - O Firewall do Windows pode pedir permissão na primeira vez que você ligar o
   Wi-Fi.
+- No Linux, o firewall pode bloquear a porta 47800 do Wi-Fi. Com ufw, libere só
+  para a sua própria rede (troque pela sua sub-rede), nunca para qualquer origem:
+    sudo ufw allow from 192.168.0.0/24 to any port 47800 proto tcp
+- O cabo USB não precisa de liberação no firewall.
 - Redes de faculdade, trabalho ou Wi-Fi público costumam bloquear a conexão
   entre aparelhos (isolamento de clientes). Se não abrir, use o cabo USB no
   Android.

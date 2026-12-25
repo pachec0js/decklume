@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 decklume-core = { path = "../crates/decklume-core" }
-if-addrs = "0.16.0"
+netdev = { version = "0.48.1", default-features = false, features = ["gateway"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tauri = "2.13.0"

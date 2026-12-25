@@ -9,7 +9,10 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use captura::GerenciadorCaptura;
-use controle::{AparelhoUsb, Controle, ConviteResposta, ErroComandoLayout, Estado};
+use controle::{
+    AparelhoUsb, Controle, ConviteResposta, ErroComandoLayout, Estado, IntencaoLigar,
+    ResultadoLigarWifi,
+};
 use decklume_core::usb::AdbDoSistema;
 use decklume_core::{ConfigLayout, EventoPainel, PORTA_PADRAO, ResumoAparelho};
 use serde::Serialize;
@@ -54,19 +57,37 @@ async fn estado(controle: State<'_, Controle>) -> Result<Estado, String> {
 }
 
 #[tauri::command]
-async fn listar_redes() -> Result<Vec<rede::Rede>, String> {
-    rede::listar()
+async fn listar_redes(controle: State<'_, Controle>) -> Result<Vec<rede::RedePublica>, String> {
+    Ok(controle.redes_publicas(&controle.ler_redes().await?).await)
 }
 
 #[tauri::command]
-async fn ligar_wifi(ip: Ipv4Addr, controle: State<'_, Controle>) -> Result<(), String> {
-    controle.ligar_wifi(ip, &rede::listar()?).await
+async fn pedir_wifi(controle: State<'_, Controle>) -> Result<(), String> {
+    controle.pedir_wifi().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn ligar_wifi(
+    ip: Ipv4Addr,
+    intencao: IntencaoLigar,
+    rede_id: u64,
+    controle: State<'_, Controle>,
+) -> Result<ResultadoLigarWifi, String> {
+    controle
+        .ligar_wifi(ip, intencao, rede_id, &controle.ler_redes().await?)
+        .await
 }
 
 #[tauri::command]
 async fn desligar_wifi(controle: State<'_, Controle>) -> Result<(), String> {
     controle.desligar_wifi().await;
     Ok(())
+}
+
+#[tauri::command]
+async fn esquecer_rede_wifi(controle: State<'_, Controle>) -> Result<(), String> {
+    controle.esquecer_rede_atual().await
 }
 
 #[tauri::command]
@@ -91,7 +112,7 @@ async fn criar_convite(controle: State<'_, Controle>) -> Result<ConviteResposta,
 
 #[tauri::command]
 async fn cancelar_convite(controle: State<'_, Controle>) -> Result<(), String> {
-    controle.cancelar_convite();
+    controle.cancelar_convite().await;
     Ok(())
 }
 
@@ -175,6 +196,7 @@ fn main() {
                 tauri::async_runtime::block_on(Controle::iniciar(painel, PORTA_PADRAO, emissor))
                     .map_err(std::io::Error::other)?;
             let mut usb_alterado_rx = controle.assinar_usb_alterado();
+            let mut wifi_alterado_rx = controle.assinar_wifi_alterado();
             let mut falhas_teclado_rx = controle.assinar_falhas_teclado();
             app.manage(controle);
 
@@ -182,6 +204,13 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 while usb_alterado_rx.changed().await.is_ok() {
                     let _ = janela_usb.emit("usb_alterado", ());
+                }
+            });
+
+            let janela_wifi = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while wifi_alterado_rx.changed().await.is_ok() {
+                    let _ = janela_wifi.emit("wifi_alterado", ());
                 }
             });
 
@@ -229,8 +258,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             estado,
             listar_redes,
+            pedir_wifi,
             ligar_wifi,
             desligar_wifi,
+            esquecer_rede_wifi,
             listar_usb,
             conectar_usb,
             desconectar_usb,

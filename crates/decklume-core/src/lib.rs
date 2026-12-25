@@ -8,6 +8,7 @@ pub mod limitador;
 pub mod pareamento;
 mod persistencia;
 pub mod protocolo;
+pub mod redes_confiaveis;
 pub mod servidor;
 pub mod sessao;
 pub mod teclado;
@@ -40,6 +41,10 @@ pub use protocolo::{
     TAMANHO_MAXIMO_MENSAGEM_SERVIDOR, VERSAO_PROTOCOLO, botao_id_valido,
     interpretar_mensagem_texto, serializar_mensagem_servidor,
 };
+pub use redes_confiaveis::{
+    ArmazenamentoRedesConfiaveis, IdentidadeRede, LIMITE_REDES_CONFIAVEIS, MacGateway,
+    VERSAO_ARQUIVO_REDES_CONFIAVEIS, caminho_redes_confiaveis_padrao, validar_sub_rede_ipv4,
+};
 pub use servidor::{
     ControleSessoesServidor, ErroServidor, LIMITE_CONEXOES_WS, ServidorVinculado, criar_router,
     vincular_servidor,
@@ -59,4 +64,9 @@ pub fn inicializar_logs() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .try_init();
+}
+
+/// Registra no terminal um aviso não sensível sobre o servidor Wi-Fi (nunca com MAC ou convite).
+pub fn registrar_aviso_wifi(mensagem: &str) {
+    tracing::warn!(erro = %mensagem, "problema no Wi-Fi");
 }

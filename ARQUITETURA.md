@@ -64,7 +64,9 @@ Cada recurso que depende do sistema fica atrás de um trait, com implementaçõe
 
 - Porta padrão: `47800`, configurável.
 - **USB:** o servidor escuta em `127.0.0.1`; o app roda `adb reverse tcp:47800 tcp:47800` e abre o painel no celular. No MVP, o `adb` é detectado no sistema, não embutido.
-- **Wi-Fi:** desligado por padrão. Ao ligar, o usuário escolhe a interface e o servidor escuta **naquele IP**, nunca em `0.0.0.0`. Se o IP mudar, o app avisa e gera outro QR.
+- **Escolha do modo (Fabio, 25/12/2026):** o app abre com duas opções, cabo ou Wi-Fi (QR), sem nenhuma marcada. O Wi-Fi só liga, e o QR só é gerado, depois que a pessoa escolhe Wi-Fi. Quem usa cabo não abre porta na rede.
+- **Wi-Fi (revisto com o Fabio em 24 e 25/12/2026):** depois de escolhido, liga sem perguntar só em **rede confiável**. O app escolhe a rede (interface física, IPv4 privado e com gateway; Wi-Fi antes de cabo de rede) e, na primeira vez, pergunta se pode confiar nela. A rede é reconhecida pelo MAC do gateway mais a sub-rede (`netdev`), guardados em `redes-confiaveis.json` (`0600`). Isso evita ligar por engano em outra rede, mas não é prova contra quem falsifique o MAC. O servidor escuta **naquele IP**, nunca em `0.0.0.0`. Se a rede mudar, desliga na hora e só religa se a nova for confiável. Ligado e sem celular conectado, mostra um QR que se renova enquanto a janela está visível; com celular conectado, o QR some e só volta em **Conectar outro celular**; aparelho novo continua exigindo **Permitir** no PC.
+- **Lista USB:** o celular plugado aparece sozinho; abrir o painel nele exige clicar em **Conectar**.
 - Queda de conexão: o painel reconecta sozinho com espera crescente.
 
 ### Tela cheia

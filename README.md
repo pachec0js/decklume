@@ -16,25 +16,46 @@ cargo run -p decklume
 
 Gere o build antes do `cargo`: o app inclui as páginas prontas.
 
+Em **Conectar celular**, escolha **Pelo cabo (Android)** ou **Pelo Wi-Fi, com QR Code (Android e iPhone)**. O app abre sem nenhuma opção marcada: enquanto você não escolher o Wi-Fi, nenhuma porta é aberta na rede e nenhum QR é gerado, mesmo em rede confiável.
+
 ### Celular por cabo USB (Android — modo mais seguro)
 
 1. Instale o `adb` (Android Platform Tools) no PC (na versão portátil Windows ele já acompanha a pasta).
 2. No celular, ative a **Depuração USB** nas Opções do desenvolvedor e conecte o cabo.
-3. Autorize o PC na tela do celular, clique em **Procurar celulares** e depois em **Conectar**.
+3. Na janela do PC, clique em **Pelo cabo (Android)** e autorize o PC na tela do celular. Ele aparece sozinho em até 3 segundos; clique em **Conectar**. Pelo cabo, o Wi-Fi não é necessário e o firewall não atrapalha.
 4. O Decklume lê o modelo do aparelho pelo `adb`, cria um convite USB de uso único e abre o navegador já com `#p=...`, pareando automaticamente sem pedir código nem confirmação no PC. Se já estiver pareado, entra autenticado direto.
 5. Enquanto o painel estiver aberto pelo cabo, a janela do PC mostra **Conectado: painel aberto no celular** e apenas o botão **Desconectar**. Ao clicar em **Desconectar**, o Decklume remove o `adb reverse` e encerra imediatamente a sessão daquele celular (ele mostra **"Desconectado pelo PC. Clique em Conectar no Decklume para voltar."**, para de tentar reconectar e continua pareado). Ao clicar em **Conectar** novamente, o painel volta a conectar sem precisar parear de novo. Tirar o cabo ou fechar a conexão do painel também faz voltar a aparecer **Conectar**.
 6. No celular, logo após conectar e autenticar, um único toque na cobertura **Toque para começar** coloca o painel em tela cheia e na horizontal (quando suportado pelo navegador). No iPhone/iPad, o aviso discreto orienta a usar **Compartilhar → Adicionar à Tela de Início**.
 
 ### Celular por Wi-Fi (Android e iPhone)
 
-1. Na janela do PC, escolha a rede e clique em **Ligar Wi-Fi** (o QR code fica disponível apenas com o Wi-Fi ligado).
-2. Clique em **Gerar convite de pareamento** e leia o QR code ou abra o endereço mostrado no navegador do celular.
+1. Clique em **Pelo Wi-Fi, com QR Code (Android e iPhone)**. Em rede confiável, o Wi-Fi liga e o QR aparece na hora.
+2. Em rede nova, a janela pergunta **Você confia nesta rede?**. Escolha **Confiar e ligar** na rede da sua casa: das próximas vezes, um clique no Wi-Fi já mostra o QR. **Só desta vez** liga agora e não guarda a rede.
+3. Aponte a câmera do celular para o QR code. O celular e o PC precisam estar na mesma rede.
+
+Quando um celular se conecta, o QR some e o convite é cancelado. Para mais um aparelho, clique em **Conectar outro celular**; **Esconder QR** cancela.
+
+**Trocar de opção:** ir do Wi-Fi para o cabo desliga o Wi-Fi, a menos que haja celular conectado ou um pedido aguardando **Permitir**; nesse caso ele continua ligado e aparece uma linha com **Desligar Wi-Fi**. Ir do cabo para o Wi-Fi não desconecta o celular do cabo.
+
+O Decklume escolhe a rede sozinho: Wi-Fi antes de cabo de rede, só com IP privado e gateway, ignorando containers, VMs e VPNs. Para usar outra, abra **Outras opções**, onde também ficam o endereço para digitar e **Esquecer esta rede**.
+
+- **Rede confiável** é reconhecida pelo endereço físico (MAC) do roteador **e** pela sub-rede; só um dos dois não basta. As redes (até 50) ficam em `~/.config/decklume/redes-confiaveis.json` no Linux, com permissão `0600`, e o MAC nunca aparece em log nem na janela. Isso evita ligar por engano em outra rede, mas não protege contra quem falsifique o MAC.
+- **Se a rede mudar** (outro IP, outro roteador ou interface que some), o Wi-Fi desliga em até 5 segundos e só religa sozinho se a nova rede for confiável. Se o app não conseguir conferir a rede três vezes seguidas, ele também desliga, por segurança.
+- **Desligar Wi-Fi** volta às duas opções e não apaga a confiança. O Wi-Fi só liga de novo com outro clique. **Esquecer esta rede** apaga a confiança e desliga.
+
+- **Firewall no Linux:** se o QR abre no celular mas a página não carrega, o firewall pode estar bloqueando a porta `47800`. O Decklume nunca altera o firewall. Com `ufw`, libere só para a sua própria rede, trocando `192.168.0.0/24` pela sua sub-rede:
+
+  ```bash
+  sudo ufw allow from 192.168.0.0/24 to any port 47800 proto tcp
+  ```
+
+  Não libere a porta para qualquer origem. O cabo USB não precisa dessa regra.
 
 > **Risco residual do Wi-Fi em HTTP:** o servidor local de Wi-Fi usa HTTP sem criptografia (TLS). Durante o pareamento por Wi-Fi, a chave do aparelho trafega em texto pela rede e um atacante ativo na mesma rede poderia interceptar ou alterar a página. Use o Wi-Fi apenas em rede doméstica confiável; **o cabo USB é o modo mais seguro**.
 
 ### Pareamento e revogação de aparelhos
 
-1. **Pelo Wi-Fi:** com o Wi-Fi ligado, clique em **Gerar convite de pareamento** para exibir o QR code (que leva o segredo no fragmento `#p=...`) e o código digitável de 12 caracteres (`XXXX-XXXX-XXXX`), válidos por 120 segundos. Ao abrir pelo QR code, o painel envia o pedido automaticamente; se abriu sem QR, digite o código e o nome na tela **Parear**. Em seguida, confirme na janela do PC clicando em **Permitir** (prazo de 60 segundos).
+1. **Pelo Wi-Fi:** com a opção Wi-Fi aberta e nenhum celular conectado (ou em **Conectar outro celular**), a janela mostra o QR code (que leva o segredo no fragmento `#p=...`) e o código digitável de 12 caracteres (`XXXX-XXXX-XXXX`), de uso único e válidos por 120 segundos. Eles se renovam sozinhos enquanto a janela está visível, nunca com um pedido aguardando resposta. Ao abrir pelo QR code, o painel envia o pedido automaticamente; se abriu sem QR, digite o código e o nome na tela **Parear**. Em seguida, confirme na janela do PC clicando em **Permitir** (prazo de 60 segundos).
 2. **Pelo cabo USB:** clique em **Conectar**; o convite USB é de uso único, usa o modelo lido pelo `adb` e pareia diretamente sem confirmação manual.
 3. Depois de pareado, o celular salva a credencial localmente e autentica toda sessão por desafio-resposta HMAC-SHA256, assinando cada toque com contador crescente.
 4. Para remover o acesso de um aparelho, clique em **Revogar** e confirme na lista **Aparelhos pareados** — conexões ativas daquele aparelho são fechadas imediatamente.

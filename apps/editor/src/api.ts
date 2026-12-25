@@ -1,17 +1,49 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
+export type SituacaoWifi = 'sem_rede' | 'perguntar' | 'desligado' | 'ligado' | 'erro';
+
+export type TipoRede = 'wifi' | 'cabo' | 'outro';
+
+export interface RedeEscolhida {
+  nomeAmigavel: string;
+  ip: string;
+  tipo: TipoRede;
+  confiavel: boolean;
+  /** Pode ligar sem perguntar: confiável ou já liberada nesta sessão. */
+  liberada: boolean;
+  /** Identificador opaco da rede, criado pelo backend a cada execução do app. */
+  redeId: number;
+}
+
+/** `ligar` só vale para rede confiável ou liberada; quem confere é o backend. */
+export type IntencaoLigar = 'ligar' | 'so_desta_vez' | 'confiar';
+
 export interface Estado {
   localAtivo: boolean;
   erroLocal: string | null;
   urlWifi: string | null;
+  situacaoWifi: SituacaoWifi;
+  redeWifi: RedeEscolhida | null;
+  erroWifi: string | null;
+  /** Muda sempre que o convite mostrado no QR deixa de valer. */
+  versaoConvite: number;
+  /** Celulares conectados agora pelo Wi-Fi. */
+  celularesWifi: number;
   ehWayland: boolean;
   ultimoMotivoFalhaTeclado: string | null;
 }
 
-export interface Rede {
+export interface Rede extends RedeEscolhida {
   nome: string;
-  ip: string;
+  subRede: string;
+}
+
+export interface ResultadoLigarWifi {
+  lembrouRede: boolean;
+  aviso: string | null;
+  /** Nada foi ligado: esta rede precisa da resposta do usuário. */
+  pergunta: RedeEscolhida | null;
 }
 
 export interface Aparelho {
@@ -91,8 +123,12 @@ export interface ErroComandoLayout {
 export const api = {
   estado: () => invoke<Estado>('estado'),
   listarRedes: () => invoke<Rede[]>('listar_redes'),
-  ligarWifi: (ip: string) => invoke<void>('ligar_wifi', { ip }),
+  /** Escolheu o Wi-Fi: liga, pergunta ou mostra o motivo em `estado()`. */
+  pedirWifi: () => invoke<void>('pedir_wifi'),
+  ligarWifi: (ip: string, intencao: IntencaoLigar, redeId: number) =>
+    invoke<ResultadoLigarWifi>('ligar_wifi', { ip, intencao, redeId }),
   desligarWifi: () => invoke<void>('desligar_wifi'),
+  esquecerRedeWifi: () => invoke<void>('esquecer_rede_wifi'),
   listarUsb: () => invoke<Aparelho[]>('listar_usb'),
   conectarUsb: (serial: string) => invoke<void>('conectar_usb', { serial }),
   desconectarUsb: (serial: string) => invoke<void>('desconectar_usb', { serial }),
@@ -117,6 +153,7 @@ export const api = {
     ),
   aoParearAparelho: (tratar: () => void) => listen('aparelho_pareado', () => tratar()),
   aoAlterarUsb: (tratar: () => void) => listen('usb_alterado', () => tratar()),
+  aoAlterarWifi: (tratar: () => void) => listen('wifi_alterado', () => tratar()),
   aoFalharTeclado: (tratar: (motivo: string | null) => void) =>
     listen<{ motivo: string | null }>('falha_teclado', (evento) =>
       tratar(evento.payload.motivo),
